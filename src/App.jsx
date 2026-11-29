@@ -11,9 +11,7 @@ import {
   Trash2,
   X,
   Check,
-  Filter,
   Info,
-  Shield,
   Database,
   RefreshCw,
   AlertCircle,
@@ -21,63 +19,97 @@ import {
   Eye,
   Sparkles,
   Wifi,
-  Globe,
   Gift,
-  FileText
+  FileText,
+  SlidersHorizontal,
+  LayoutGrid,
+  Table as TableIcon
 } from 'lucide-react';
 
 // ==========================================
-// SUPABASE CONFIGURATION (PRE-CONFIGURED)
+// SUPABASE CONFIGURATION
 // ==========================================
 const SUPABASE_URL = 'https://mlgysecybqaghzyvwyuk.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_0ZcfFaK8UdUBvtmIFgEgzQ_MEXmaGU3';
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-// ==========================================
-// HELPER: PRICE BAND BUCKETING
-// ==========================================
-const getPriceBand = (minFee) => {
-  const fee = Number(minFee) || 0;
-  if (fee < 100) return { label: '<$100', order: 1 };
-  if (fee < 130) return { label: '<$130', order: 2 };
-  if (fee < 160) return { label: '<$160', order: 3 };
-  if (fee < 200) return { label: '<$200', order: 4 };
-  if (fee < 250) return { label: '<$250', order: 5 };
-  if (fee < 300) return { label: '<$300', order: 6 };
-  return { label: '$300+', order: 7 };
-};
+const DEFAULT_RANGES = [
+  { id: 'pr_1', label: '<$100', max_value: 100, sort_order: 1 },
+  { id: 'pr_2', label: '<$130', max_value: 130, sort_order: 2 },
+  { id: 'pr_3', label: '<$160', max_value: 160, sort_order: 3 },
+  { id: 'pr_4', label: '<$200', max_value: 200, sort_order: 4 },
+  { id: 'pr_5', label: '<$250', max_value: 250, sort_order: 5 },
+  { id: 'pr_6', label: '<$300', max_value: 300, sort_order: 6 },
+  { id: 'pr_7', label: '$300+', max_value: 999999, sort_order: 7 }
+];
+
+const CONTRACT_PRESETS = ['6', '12', '24', '30', '36', 'Other'];
 
 export default function App() {
   // Auth State
   const [currentUser, setCurrentUser] = useState(null);
-  const [loginUsername, setLoginUsername] = useState('admin');
-  const [loginPassword, setLoginPassword] = useState('123');
+  const [loginUsername, setLoginUsername] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
 
   // Navigation State: 'matrix' | 'admin'
   const [activeView, setActiveView] = useState('matrix');
-  // Admin Sub-tabs: 'offers' | 'operators' | 'segments' | 'users'
+  // Admin Sub-tabs: 'offers' | 'operators' | 'segments' | 'ranges' | 'users'
   const [adminTab, setAdminTab] = useState('offers');
+
+  // Responsive Display Mode ('auto' | 'table' | 'cards')
+  const [viewMode, setViewMode] = useState('auto');
+  const [isMobileScreen, setIsMobileScreen] = useState(
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
 
   // Database Data State
   const [users, setUsers] = useState([]);
   const [operators, setOperators] = useState([]);
   const [segments, setSegments] = useState([]);
+  const [priceRanges, setPriceRanges] = useState(DEFAULT_RANGES);
   const [offers, setOffers] = useState([]);
 
   // Connection & Loading State
-  const [dbStatus, setDbStatus] = useState('connecting'); // 'connecting' | 'connected' | 'error'
+  const [dbStatus, setDbStatus] = useState('connecting');
   const [dbErrorMsg, setDbErrorMsg] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
   // Front-end Filter State
   const [selectedSegmentId, setSelectedSegmentId] = useState('');
   const [selectedOperatorIds, setSelectedOperatorIds] = useState([]);
-  const [poolOnly, setPoolOnly] = useState(false);
 
   // Pop-up Detail Modal State
   const [detailOffer, setDetailOffer] = useState(null);
+
+  // Override Vite's default #root max-width: 1280px so 1080p uses 100% full width
+  useEffect(() => {
+    const styleEl = document.createElement('style');
+    styleEl.innerHTML = `
+      html, body, #root {
+        width: 100% !important;
+        max-width: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+      }
+    `;
+    document.head.appendChild(styleEl);
+    return () => {
+      document.head.removeChild(styleEl);
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleResize = () => {
+      setIsMobileScreen(window.innerWidth < 768);
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  const effectiveDisplayMode =
+    viewMode === 'auto' ? (isMobileScreen ? 'cards' : 'table') : viewMode;
 
   // ==========================================
   // LOAD DATA FROM SUPABASE
@@ -87,11 +119,12 @@ export default function App() {
     setDbStatus('connecting');
     setDbErrorMsg('');
     try {
-      const [uRes, opRes, segRes, offRes] = await Promise.all([
+      const [uRes, opRes, segRes, offRes, rangeRes] = await Promise.all([
         supabase.from('app_users').select('*'),
         supabase.from('operators').select('*'),
         supabase.from('segments').select('*'),
-        supabase.from('offers').select('*')
+        supabase.from('offers').select('*'),
+        supabase.from('price_ranges').select('*').order('sort_order', { ascending: true })
       ]);
 
       if (uRes.error) throw uRes.error;
@@ -104,7 +137,14 @@ export default function App() {
       setSegments(segRes.data || []);
       setOffers(offRes.data || []);
 
-      // Initialize default filters if empty
+      if (!rangeRes.error && rangeRes.data && rangeRes.data.length > 0) {
+        setPriceRanges(
+          [...rangeRes.data]
+            .map((r) => ({ ...r, label: String(r.label || '').replace(/\\/g, '') }))
+            .sort((a, b) => Number(a.sort_order) - Number(b.sort_order))
+        );
+      }
+
       if (segRes.data && segRes.data.length > 0 && !selectedSegmentId) {
         setSelectedSegmentId(segRes.data[0].id);
       }
@@ -133,7 +173,9 @@ export default function App() {
     e.preventDefault();
     setLoginError('');
     const matched = users.find(
-      (u) => u.username.toLowerCase() === loginUsername.trim().toLowerCase() && u.password === loginPassword
+      (u) =>
+        u.username.toLowerCase() === loginUsername.trim().toLowerCase() &&
+        u.password === loginPassword
     );
     if (matched) {
       setCurrentUser(matched);
@@ -145,7 +187,36 @@ export default function App() {
 
   const handleLogout = () => {
     setCurrentUser(null);
+    setLoginUsername('');
+    setLoginPassword('');
     setLoginError('');
+  };
+
+  // ==========================================
+  // DYNAMIC PRICE BAND MATCHING (FROM DB CONFIG)
+  // ==========================================
+  const getMatchedRange = (minFee) => {
+    const fee = Number(minFee) || 0;
+    const sortedRanges = [...priceRanges].sort(
+      (a, b) => Number(a.max_value) - Number(b.max_value)
+    );
+    for (let i = 0; i < sortedRanges.length; i++) {
+      if (fee < Number(sortedRanges[i].max_value)) {
+        return {
+          id: sortedRanges[i].id,
+          label: String(sortedRanges[i].label || '').replace(/\\/g, ''),
+          order: Number(sortedRanges[i].sort_order) || i + 1
+        };
+      }
+    }
+    const last = sortedRanges[sortedRanges.length - 1];
+    return last
+      ? {
+          id: last.id,
+          label: String(last.label || '').replace(/\\/g, ''),
+          order: Number(last.sort_order) || 999
+        }
+      : { id: 'default', label: `$${fee}`, order: 999 };
   };
 
   // ==========================================
@@ -160,47 +231,57 @@ export default function App() {
       .filter((off) => {
         if (selectedSegmentId && off.segment_id !== selectedSegmentId) return false;
         if (!selectedOperatorIds.includes(off.operator_id)) return false;
-        if (poolOnly && !off.is_pool) return false;
         return true;
       })
       .sort((a, b) => Number(a.min_fee) - Number(b.min_fee));
-  }, [offers, selectedSegmentId, selectedOperatorIds, poolOnly]);
+  }, [offers, selectedSegmentId, selectedOperatorIds]);
 
-  // Group filtered offers into Price Band Rows -> Operator Columns -> Sorted List
   const matrixRows = useMemo(() => {
     const bandMap = new Map();
 
     filteredOffers.forEach((off) => {
-      const band = getPriceBand(off.min_fee);
-      if (!bandMap.has(band.label)) {
-        bandMap.set(band.label, {
+      const band = getMatchedRange(off.min_fee);
+      if (!bandMap.has(band.id)) {
+        bandMap.set(band.id, {
+          id: band.id,
           label: band.label,
           order: band.order,
-          byOperator: {}
+          byOperator: {},
+          allOffersInBand: []
         });
       }
-      const row = bandMap.get(band.label);
+      const row = bandMap.get(band.id);
       if (!row.byOperator[off.operator_id]) {
         row.byOperator[off.operator_id] = [];
       }
       row.byOperator[off.operator_id].push(off);
+      row.allOffersInBand.push(off);
     });
 
-    // Ensure every active operator list inside each band is sorted cheapest -> highest
     const rows = Array.from(bandMap.values()).sort((a, b) => a.order - b.order);
     rows.forEach((row) => {
       Object.keys(row.byOperator).forEach((opId) => {
         row.byOperator[opId].sort((a, b) => Number(a.min_fee) - Number(b.min_fee));
       });
+      row.allOffersInBand.sort((a, b) => Number(a.min_fee) - Number(b.min_fee));
     });
 
     return rows;
-  }, [filteredOffers]);
+  }, [filteredOffers, priceRanges]);
 
   const toggleOperatorFilter = (opId) => {
     setSelectedOperatorIds((prev) =>
       prev.includes(opId) ? prev.filter((id) => id !== opId) : [...prev, opId]
     );
+  };
+
+  const formatContracts = (offer) => {
+    if (Array.isArray(offer.contract_options) && offer.contract_options.length > 0) {
+      return offer.contract_options
+        .map((c) => (/^\d+$/.test(String(c).trim()) ? `${c}個月` : c))
+        .join(' / ');
+    }
+    return offer.contract_months ? `${offer.contract_months}個月` : '24個月';
   };
 
   // ==========================================
@@ -244,7 +325,7 @@ export default function App() {
     }
   };
 
-  // --- 2. OPERATORS ---
+  // --- 2A. OPERATORS ---
   const [editingOperator, setEditingOperator] = useState(null);
   const saveOperator = async (opData) => {
     setIsLoading(true);
@@ -292,7 +373,7 @@ export default function App() {
     }
   };
 
-  // --- 3. SEGMENTS ---
+  // --- 2B. SEGMENTS ---
   const [editingSegment, setEditingSegment] = useState(null);
   const saveSegment = async (segData) => {
     setIsLoading(true);
@@ -326,21 +407,143 @@ export default function App() {
     }
   };
 
-  // --- 4. OFFERS ---
-  const [editingOffer, setEditingOffer] = useState(null);
-  const saveOffer = async (offData) => {
+  // --- 2C. PRICE RANGES ---
+  const [editingRange, setEditingRange] = useState(null);
+  const saveRange = async (rangeData) => {
+    if (!rangeData.label.trim() || rangeData.max_value === '') {
+      alert('請填寫區間顯示名稱及上限金額');
+      return;
+    }
     setIsLoading(true);
     try {
+      const payload = {
+        id: rangeData.id || `pr_${Date.now()}`,
+        label: rangeData.label.replace(/\\/g, '').trim(),
+        max_value: Number(rangeData.max_value),
+        sort_order: Number(rangeData.sort_order) || priceRanges.length + 1
+      };
+      const { error } = await supabase.from('price_ranges').upsert(payload);
+      if (error) throw error;
+      await fetchAllData();
+      setEditingRange(null);
+    } catch (err) {
+      alert('儲存價格區間失敗：' + err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const deleteRange = async (id) => {
+    if (!window.confirm('確定刪除此價格區間？')) return;
+    setIsLoading(true);
+    try {
+      const { error } = await supabase.from('price_ranges').delete().eq('id', id);
+      if (error) throw error;
+      await fetchAllData();
+    } catch (err) {
+      alert('刪除失敗：' + err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // --- 3. OFFERS ---
+  const [editingOffer, setEditingOffer] = useState(null);
+
+  const openNewOfferForm = () => {
+    setEditingOffer({
+      operator_id: '', // Default Null
+      segment_id: segments[0]?.id || '',
+      operator_segment_name: '',
+      min_fee: '', // No default
+      max_fee: '', // No default
+      fee_note_red: '',
+      fee_details: '',
+      contract_options: ['24'], // Default 24
+      other_contract_text: '',
+      is_pool: false,
+      network_type: '5G',
+      local_data: '50GB',
+      fup_speed: 'FUP 1Mbps',
+      cba_data: '3GB 中澳', // Default 3GB 中澳
+      apac_data: '',
+      vas: [],
+      premium_options: [],
+      promo_red: '雙11(額外每 10GB 香港 + 1GB 中澳) Till 26年11月15日',
+      is_highlighted: false
+    });
+  };
+
+  const openEditOfferForm = (off) => {
+    const existingContracts =
+      Array.isArray(off.contract_options) && off.contract_options.length > 0
+        ? off.contract_options
+        : off.contract_months
+        ? [String(off.contract_months)]
+        : ['24'];
+
+    const standardSet = ['6', '12', '24', '30', '36'];
+    const customItems = existingContracts.filter((c) => !standardSet.includes(String(c)));
+    const normalizedOptions = existingContracts.map((c) =>
+      standardSet.includes(String(c)) ? String(c) : 'Other'
+    );
+
+    setEditingOffer({
+      ...off,
+      contract_options: Array.from(new Set(normalizedOptions)),
+      other_contract_text: customItems.join(', ')
+    });
+  };
+
+  const toggleContractOption = (opt) => {
+    setEditingOffer((prev) => {
+      const current = prev.contract_options || [];
+      const exists = current.includes(opt);
+      const updated = exists ? current.filter((item) => item !== opt) : [...current, opt];
+      return { ...prev, contract_options: updated };
+    });
+  };
+
+  const saveOffer = async (offData) => {
+    if (!offData.operator_id) {
+      alert('請先選擇電訊商！');
+      return;
+    }
+    if (offData.min_fee === '' || offData.min_fee === null) {
+      alert('請填寫最低平均月費(包括行政費)！');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const minVal = Number(offData.min_fee);
+      const maxVal =
+        offData.max_fee === '' || offData.max_fee === null ? minVal : Number(offData.max_fee);
+
+      const selectedOpts = offData.contract_options || ['24'];
+      const finalContracts = [];
+      selectedOpts.forEach((opt) => {
+        if (opt === 'Other') {
+          const customText = (offData.other_contract_text || '').trim();
+          finalContracts.push(customText || 'Other');
+        } else {
+          finalContracts.push(opt);
+        }
+      });
+
+      const firstNumericContract = finalContracts.find((c) => /^\d+$/.test(String(c)));
+
       const payload = {
         id: offData.id || `off_${Date.now()}`,
         operator_id: offData.operator_id,
         segment_id: offData.segment_id,
         operator_segment_name: offData.operator_segment_name || '',
-        min_fee: Number(offData.min_fee) || 0,
-        max_fee: Number(offData.max_fee) || Number(offData.min_fee) || 0,
+        min_fee: minVal,
+        max_fee: maxVal,
         fee_note_red: offData.fee_note_red || '',
         fee_details: offData.fee_details || '',
-        contract_months: Number(offData.contract_months) || 24,
+        contract_months: firstNumericContract ? Number(firstNumericContract) : 24,
+        contract_options: finalContracts.length > 0 ? finalContracts : ['24'],
         is_pool: Boolean(offData.is_pool),
         network_type: offData.network_type || '5G',
         local_data: offData.local_data || '',
@@ -389,14 +592,14 @@ export default function App() {
   };
 
   // ==========================================
-  // VIEW 1: LOGIN SCREEN
+  // VIEW 1: CLEAN LOGIN SCREEN
   // ==========================================
   if (!currentUser) {
     return (
-      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+      <div className="min-h-screen w-full bg-slate-100 flex items-center justify-center p-4">
         <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md overflow-hidden">
-          <div className="bg-slate-900 p-6 text-white">
-            <div className="flex items-center justify-between mb-2">
+          <div className="bg-slate-900 p-6 sm:p-8 text-white">
+            <div className="flex items-center justify-between mb-3">
               <span className="text-xs font-semibold uppercase tracking-wider text-sky-400">
                 HK Telecom Intelligence
               </span>
@@ -414,11 +617,13 @@ export default function App() {
                 </span>
               )}
             </div>
-            <h1 className="text-xl font-bold">香港流動電訊服務計劃比較系統</h1>
-            <p className="text-slate-400 text-sm mt-1">管理層橫向一覽表及後台數據管理平台</p>
+            <h1 className="text-xl sm:text-2xl font-bold">香港流動電訊服務計劃比較系統</h1>
+            <p className="text-slate-400 text-xs sm:text-sm mt-1">
+              管理層橫向一覽表及後台數據管理平台
+            </p>
           </div>
 
-          <form onSubmit={handleLogin} className="p-6 space-y-4">
+          <form onSubmit={handleLogin} className="p-6 sm:p-8 space-y-5">
             {dbStatus === 'error' && (
               <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700">
                 資料庫連線錯誤：{dbErrorMsg}
@@ -433,31 +638,37 @@ export default function App() {
             )}
 
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">登入帳號 (Login ID)</label>
+              <label className="block text-sm font-medium text-slate-700 mb-1.5">
+                登入帳號 (Login ID)
+              </label>
               <input
                 type="text"
                 required
+                autoComplete="username"
                 value={loginUsername}
                 onChange={(e) => setLoginUsername(e.target.value)}
-                className="w-full px-3.5 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-sky-500 focus:border-sky-500 outline-none"
-                placeholder="請輸入帳號"
+                className="w-full px-4 py-2.5 text-base border border-slate-300 rounded-xl focus:ring-2 focus:ring-sky-500 focus:border-sky-500 outline-none"
+                placeholder="請輸入登入帳號"
               />
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">密碼 (Password)</label>
+              <label className="block text-sm font-medium text-slate-700 mb-1.5">
+                密碼 (Password)
+              </label>
               <input
                 type="password"
                 required
+                autoComplete="current-password"
                 value={loginPassword}
                 onChange={(e) => setLoginPassword(e.target.value)}
-                className="w-full px-3.5 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-sky-500 focus:border-sky-500 outline-none"
+                className="w-full px-4 py-2.5 text-base border border-slate-300 rounded-xl focus:ring-2 focus:ring-sky-500 focus:border-sky-500 outline-none"
                 placeholder="請輸入密碼"
               />
             </div>
 
             {loginError && (
-              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-600 text-sm rounded-lg">
+              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-600 text-sm rounded-xl">
                 {loginError}
               </div>
             )}
@@ -465,49 +676,10 @@ export default function App() {
             <button
               type="submit"
               disabled={dbStatus === 'connecting'}
-              className="w-full bg-slate-900 hover:bg-slate-800 text-white font-semibold py-2.5 rounded-lg transition disabled:opacity-50"
+              className="w-full bg-slate-900 hover:bg-slate-800 text-white font-semibold py-3 rounded-xl transition disabled:opacity-50 text-base shadow-sm"
             >
               登入系統
             </button>
-
-            <div className="pt-3 border-t border-slate-100">
-              <p className="text-xs text-slate-500 mb-2">快速測試帳號（密碼皆為 123）：</p>
-              <div className="grid grid-cols-3 gap-2 text-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginUsername('admin');
-                    setLoginPassword('123');
-                  }}
-                  className="p-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded text-center"
-                >
-                  <div className="font-bold text-slate-800">admin</div>
-                  <div className="text-slate-500">管理員全權限</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginUsername('editor');
-                    setLoginPassword('123');
-                  }}
-                  className="p-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded text-center"
-                >
-                  <div className="font-bold text-slate-800">editor</div>
-                  <div className="text-slate-500">產品編輯員</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginUsername('sales');
-                    setLoginPassword('123');
-                  }}
-                  className="p-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded text-center"
-                >
-                  <div className="font-bold text-slate-800">sales</div>
-                  <div className="text-slate-500">前線檢視者</div>
-                </button>
-              </div>
-            </div>
           </form>
         </div>
       </div>
@@ -519,21 +691,23 @@ export default function App() {
   const isAdmin = currentUser.role === 'admin';
 
   // ==========================================
-  // MAIN AUTHENTICATED SHELL
+  // MAIN AUTHENTICATED SHELL (TRUE 100% FULL-SCREEN WIDTH)
   // ==========================================
   return (
-    <div className="min-h-screen bg-slate-100 flex flex-col">
-      {/* TOP NAVIGATION BAR */}
-      <header className="bg-slate-900 text-white shadow-md sticky top-0 z-30">
-        <div className="max-w-[1600px] mx-auto px-4 h-14 flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2">
-              <Radio className="w-5 h-5 text-sky-400" />
-              <span className="font-bold text-base tracking-tight">HK Mobile Plan Matrix</span>
+    <div className="min-h-screen w-full bg-slate-100 flex flex-col">
+      {/* FULL-BLEED TOP NAVIGATION BAR */}
+      <header className="w-full bg-slate-900 text-white shadow-md sticky top-0 z-30">
+        <div className="w-full px-3 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-1.5">
+              <Radio className="w-4 h-4 text-sky-400 shrink-0" />
+              <span className="font-bold text-sm sm:text-base tracking-tight">
+                HK Mobile Plan Matrix
+              </span>
             </div>
 
             {/* View Switcher */}
-            <nav className="flex items-center bg-slate-800 p-1 rounded-lg ml-2">
+            <nav className="flex items-center bg-slate-800 p-0.5 rounded-lg">
               <button
                 onClick={() => setActiveView('matrix')}
                 className={`px-3 py-1 rounded-md text-xs font-medium transition ${
@@ -542,7 +716,7 @@ export default function App() {
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
-                管理層一覽表 (Front-End)
+                一覽表
               </button>
               {canAccessAdmin && (
                 <button
@@ -553,32 +727,32 @@ export default function App() {
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  後台設定與錄入 (Admin)
+                  後台管理
                 </button>
               )}
             </nav>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
             {/* Sync Status Pill */}
             <button
               onClick={fetchAllData}
               title="點擊重新同步 Supabase 雲端資料"
-              className="hidden sm:inline-flex items-center gap-1.5 text-xs bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2.5 py-1 rounded-full hover:bg-emerald-500/25 transition"
+              className="inline-flex items-center gap-1.5 text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2.5 py-0.5 rounded-full hover:bg-emerald-500/25 transition"
             >
-              <Database className="w-3.5 h-3.5" />
-              <span>已連線 Supabase 雲端</span>
+              <Database className="w-3 h-3" />
+              <span className="hidden md:inline">已連線 Supabase</span>
               <RefreshCw className={`w-3 h-3 ${isLoading ? 'animate-spin' : ''}`} />
             </button>
 
-            <div className="text-right hidden md:block">
+            <div className="text-right hidden sm:block leading-tight">
               <div className="text-xs font-semibold text-white">{currentUser.name}</div>
               <div className="text-[10px] text-slate-400 uppercase">{currentUser.role}</div>
             </div>
 
             <button
               onClick={handleLogout}
-              className="inline-flex items-center gap-1 text-xs bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white px-3 py-1.5 rounded-lg transition"
+              className="inline-flex items-center gap-1 text-xs bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white px-2.5 py-1 rounded-lg transition"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span>登出</span>
@@ -588,22 +762,22 @@ export default function App() {
       </header>
 
       {/* ==========================================
-          VIEW 2: EXECUTIVE MATRIX FRONT-END
+          VIEW 2: TRUE FULL-SCREEN 1080P & MOBILE PORTRAIT VIEWER
       ========================================== */}
       {activeView === 'matrix' && (
-        <main className="flex-1 max-w-[1600px] w-full mx-auto p-4 space-y-4">
-          {/* FILTER CONTROL BAR */}
-          <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-4">
-            <div className="flex flex-wrap items-center gap-4">
+        <main className="flex-1 w-full px-1.5 sm:px-2.5 py-2 space-y-2">
+          {/* SLIM SINGLE-LINE COMPACT FILTER BAR */}
+          <div className="w-full bg-white rounded-lg shadow-xs border border-slate-200 px-3 py-2 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 sm:gap-4">
               {/* Target Segment Selector */}
-              <div>
-                <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
-                  1. 選擇 Target Segment
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                <label className="text-xs font-bold uppercase text-slate-500 whitespace-nowrap">
+                  Target Segment:
                 </label>
                 <select
                   value={selectedSegmentId}
                   onChange={(e) => setSelectedSegmentId(e.target.value)}
-                  className="bg-slate-50 border border-slate-300 text-slate-900 text-sm font-semibold rounded-lg px-3 py-2 focus:ring-2 focus:ring-sky-500 outline-none min-w-[220px]"
+                  className="flex-1 sm:flex-initial bg-slate-50 border border-slate-300 text-slate-900 text-xs sm:text-sm font-bold rounded-md px-2.5 py-1 focus:ring-2 focus:ring-sky-500 outline-none sm:min-w-[210px]"
                 >
                   {segments.map((seg) => (
                     <option key={seg.id} value={seg.id}>
@@ -614,83 +788,116 @@ export default function App() {
               </div>
 
               {/* Multi-Select Operators */}
-              <div>
-                <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
-                  2. 篩選比較電訊商 (可多選)
-                </label>
-                <div className="flex flex-wrap items-center gap-2">
-                  {operators.map((op) => {
-                    const active = selectedOperatorIds.includes(op.id);
-                    return (
-                      <button
-                        key={op.id}
-                        onClick={() => toggleOperatorFilter(op.id)}
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border transition ${
-                          active
-                            ? 'border-slate-800 shadow-sm text-slate-900'
-                            : 'bg-slate-50 border-slate-200 text-slate-400 opacity-60'
-                        }`}
-                        style={{ backgroundColor: active ? op.color : undefined }}
-                      >
-                        {active && <Check className="w-3.5 h-3.5" />}
-                        {op.name}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Pool Data Toggle */}
-              <div className="pt-4 sm:pt-5">
-                <label className="inline-flex items-center gap-2 cursor-pointer select-none bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100">
-                  <input
-                    type="checkbox"
-                    checked={poolOnly}
-                    onChange={(e) => setPoolOnly(e.target.checked)}
-                    className="rounded text-sky-600 focus:ring-sky-500"
-                  />
-                  <span>只顯示共享數據 (Pool Data)</span>
-                </label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-bold uppercase text-slate-500 mr-0.5">電訊商:</span>
+                {operators.map((op) => {
+                  const active = selectedOperatorIds.includes(op.id);
+                  return (
+                    <button
+                      key={op.id}
+                      onClick={() => toggleOperatorFilter(op.id)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold border transition ${
+                        active
+                          ? 'border-slate-800 shadow-2xs text-slate-900'
+                          : 'bg-slate-50 border-slate-200 text-slate-400 opacity-60'
+                      }`}
+                      style={{ backgroundColor: active ? op.color : undefined }}
+                    >
+                      {active && <Check className="w-3 h-3" />}
+                      {op.name}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            <div className="text-xs text-slate-500 flex items-center gap-1.5">
-              <Info className="w-4 h-4 text-sky-500" />
-              <span>點擊任何月費或計劃內容可開啟詳細計算及禮品選擇視窗</span>
+            {/* Right Controls: Display Layout Switcher & Hint */}
+            <div className="flex flex-wrap items-center justify-between lg:justify-end gap-3 pt-1.5 lg:pt-0 border-t lg:border-t-0 border-slate-100">
+              <div className="text-[11px] text-slate-500 flex items-center gap-1">
+                <Info className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                <span>點擊計劃查看月費明細及禮品</span>
+              </div>
+
+              {/* Manual Layout Toggle */}
+              <div className="inline-flex items-center bg-slate-100 p-0.5 rounded-md border border-slate-200">
+                <button
+                  onClick={() => setViewMode('table')}
+                  title="1080P 全寬橫向一覽表"
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition ${
+                    effectiveDisplayMode === 'table'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  <TableIcon className="w-3 h-3" />
+                  <span>橫向表</span>
+                </button>
+                <button
+                  onClick={() => setViewMode('cards')}
+                  title="手機直屏卡片模式 (Mobile Portrait)"
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition ${
+                    effectiveDisplayMode === 'cards'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  <LayoutGrid className="w-3 h-3" />
+                  <span>直屏卡片</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* EXECUTIVE COMPARISON MATRIX TABLE */}
-          <div className="bg-white rounded-xl shadow-sm border border-slate-300 overflow-hidden">
-            {activeOperators.length === 0 ? (
-              <div className="p-12 text-center text-slate-500">
-                請在上方至少選擇一間流動電訊商進行比較。
-              </div>
-            ) : matrixRows.length === 0 ? (
-              <div className="p-12 text-center text-slate-500">
-                此 Target Segment 下暫無符合條件的服務計劃。
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left">
-                  {/* TWO-TIER STICKY TABLE HEADER */}
+          {/* EMPTY STATES */}
+          {activeOperators.length === 0 ? (
+            <div className="w-full bg-white rounded-lg border border-slate-200 p-10 text-center text-sm text-slate-500">
+              請在上方至少選擇一間流動電訊商進行比較。
+            </div>
+          ) : matrixRows.length === 0 ? (
+            <div className="w-full bg-white rounded-lg border border-slate-200 p-10 text-center text-sm text-slate-500">
+              此 Target Segment 下暫無符合條件的服務計劃。
+            </div>
+          ) : effectiveDisplayMode === 'table' ? (
+            /* ==========================================
+               100% FULL-SCREEN HIGH-DENSITY MATRIX TABLE
+               (PURE PERCENTAGE WIDTHS: NARROW MONTHLY FEE 18% : WIDE ENTITLEMENT 82%)
+            ========================================== */
+            <div className="w-full bg-white rounded-lg shadow-xs border border-slate-300 overflow-hidden">
+              <div className="w-full overflow-x-auto">
+                <table className="w-full table-fixed border-collapse text-left min-w-[960px]">
+                  <colgroup>
+                    <col style={{ width: '4.5%' }} />
+                    {activeOperators.map((op) => {
+                      const opTotalPct = 95.5 / activeOperators.length;
+                      const feePct = (opTotalPct * 0.18).toFixed(2);
+                      const entPct = (opTotalPct * 0.82).toFixed(2);
+                      return (
+                        <React.Fragment key={`col-${op.id}`}>
+                          <col style={{ width: `${feePct}%` }} />
+                          <col style={{ width: `${entPct}%` }} />
+                        </React.Fragment>
+                      );
+                    })}
+                  </colgroup>
+
+                  {/* COMPACT TWO-TIER STICKY TABLE HEADER */}
                   <thead>
-                    {/* Tier 1: Operator Brand Header */}
                     <tr>
                       <th
                         rowSpan={2}
-                        className="sticky left-0 z-20 bg-slate-100 border-b-2 border-r border-slate-300 px-3 py-3 text-center text-xs font-extrabold text-slate-700 uppercase w-24 min-w-[90px]"
+                        style={{ width: '4.5%' }}
+                        className="sticky left-0 z-20 bg-slate-100 border-b-2 border-r border-slate-300 px-1 py-1.5 text-center text-[11px] xl:text-xs font-extrabold text-slate-700 uppercase"
                       >
                         Range
-                        <div className="text-[10px] font-normal text-slate-500 mt-0.5">
-                          (由平至貴)
+                        <div className="text-[9px] font-normal text-slate-500 leading-none mt-0.5">
+                          (平至貴)
                         </div>
                       </th>
                       {activeOperators.map((op) => (
                         <th
                           key={op.id}
                           colSpan={2}
-                          className="border-b border-r border-slate-300 px-4 py-2.5 text-center text-base font-black text-slate-900 tracking-wide"
+                          className="border-b border-r border-slate-300 px-2 py-1.5 text-center text-sm xl:text-base font-black text-slate-900 tracking-wide"
                           style={{ backgroundColor: op.color }}
                         >
                           {op.name}
@@ -698,31 +905,34 @@ export default function App() {
                       ))}
                     </tr>
 
-                    {/* Tier 2: Monthly Fee & Entitlement Sub-columns */}
                     <tr>
-                      {activeOperators.map((op) => (
-                        <React.Fragment key={`${op.id}-sub`}>
-                          <th
-                            className="border-b-2 border-r border-slate-300 px-3 py-1.5 text-center text-xs font-bold text-slate-800 w-32 min-w-[125px]"
-                            style={{ backgroundColor: `${op.color}99` }}
-                          >
-                            Monthly Fee
-                          </th>
-                          <th
-                            className="border-b-2 border-r border-slate-300 px-3 py-1.5 text-center text-xs font-bold text-slate-800 min-w-[230px]"
-                            style={{ backgroundColor: `${op.color}99` }}
-                          >
-                            Entitlement
-                          </th>
-                        </React.Fragment>
-                      ))}
+                      {activeOperators.map((op) => {
+                        const opTotalPct = 95.5 / activeOperators.length;
+                        const feePct = (opTotalPct * 0.18).toFixed(2);
+                        const entPct = (opTotalPct * 0.82).toFixed(2);
+                        return (
+                          <React.Fragment key={`${op.id}-sub`}>
+                            <th
+                              className="border-b-2 border-r border-slate-300 px-1 py-1 text-center text-[10px] xl:text-[11px] font-bold text-slate-800 leading-tight"
+                              style={{ backgroundColor: `${op.color}99`, width: `${feePct}%` }}
+                            >
+                              Monthly Fee
+                            </th>
+                            <th
+                              className="border-b-2 border-r border-slate-300 px-2 py-1 text-center text-[10px] xl:text-[11px] font-bold text-slate-800 leading-tight"
+                              style={{ backgroundColor: `${op.color}99`, width: `${entPct}%` }}
+                            >
+                              Entitlement
+                            </th>
+                          </React.Fragment>
+                        );
+                      })}
                     </tr>
                   </thead>
 
-                  {/* TABLE BODY: GROUPED BY PRICE RANGE */}
+                  {/* HIGH-DENSITY TABLE BODY */}
                   <tbody>
                     {matrixRows.map((row) => {
-                      // Determine max stacked offers in this price band across operators
                       const maxStack = Math.max(
                         1,
                         ...activeOperators.map((op) => (row.byOperator[op.id] || []).length)
@@ -730,28 +940,26 @@ export default function App() {
 
                       return Array.from({ length: maxStack }).map((_, stackIdx) => (
                         <tr
-                          key={`${row.label}-${stackIdx}`}
+                          key={`${row.id}-${stackIdx}`}
                           className="border-b border-slate-300 hover:bg-slate-50/70 transition"
                         >
-                          {/* Sticky Left Range Cell (merged vertically for same price band) */}
                           {stackIdx === 0 && (
                             <td
                               rowSpan={maxStack}
-                              className="sticky left-0 z-10 bg-slate-50 border-r border-slate-300 px-3 py-4 text-center font-bold text-sm text-slate-800 align-middle"
+                              className="sticky left-0 z-10 bg-slate-50 border-r border-slate-300 px-1 py-2 text-center font-extrabold text-xs xl:text-sm text-slate-800 align-middle"
                             >
                               {row.label}
                             </td>
                           )}
 
-                          {/* Operator Offer Pair Cells */}
                           {activeOperators.map((op) => {
                             const offer = (row.byOperator[op.id] || [])[stackIdx];
 
                             if (!offer) {
                               return (
                                 <React.Fragment key={`${op.id}-empty-${stackIdx}`}>
-                                  <td className="border-r border-slate-200 px-3 py-3 bg-white"></td>
-                                  <td className="border-r border-slate-300 px-3 py-3 bg-white"></td>
+                                  <td className="border-r border-slate-200 px-1.5 py-1.5 bg-white"></td>
+                                  <td className="border-r border-slate-300 px-2 py-1.5 bg-white"></td>
                                 </React.Fragment>
                               );
                             }
@@ -759,83 +967,71 @@ export default function App() {
                             const feeText =
                               Number(offer.min_fee) === Number(offer.max_fee)
                                 ? `$${offer.min_fee}`
-                                : `$${offer.min_fee} - $${offer.max_fee}`;
+                                : `$${offer.min_fee}-$${offer.max_fee}`;
 
                             const cellBg = offer.is_highlighted ? 'bg-yellow-300' : 'bg-white';
 
                             return (
                               <React.Fragment key={offer.id}>
-                                {/* Monthly Fee Cell */}
+                                {/* Narrow Monthly Fee Cell */}
                                 <td
                                   onClick={() => setDetailOffer(offer)}
-                                  className={`border-r border-slate-200 px-3 py-3 align-top cursor-pointer group ${cellBg}`}
+                                  className={`border-r border-slate-200 px-1.5 py-1.5 align-top cursor-pointer group break-words ${cellBg}`}
                                 >
-                                  <div className="flex items-start justify-between gap-1">
+                                  <div className="flex items-start justify-between gap-0.5">
                                     <span
-                                      className={`font-extrabold text-sm ${
+                                      className={`font-extrabold text-xs xl:text-sm leading-tight ${
                                         offer.is_highlighted ? 'text-red-600' : 'text-slate-900'
                                       }`}
                                     >
                                       {feeText}
                                     </span>
-                                    <Eye className="w-3.5 h-3.5 text-slate-400 opacity-0 group-hover:opacity-100 transition shrink-0 mt-0.5" />
+                                    <Eye className="w-3 h-3 text-slate-400 opacity-0 group-hover:opacity-100 transition shrink-0 mt-0.5" />
                                   </div>
 
                                   {offer.fee_note_red && (
-                                    <div className="text-[11px] font-semibold text-red-600 leading-snug mt-1">
+                                    <div className="text-[10px] font-semibold text-red-600 leading-tight mt-0.5">
                                       {offer.fee_note_red}
-                                    </div>
-                                  )}
-
-                                  {offer.operator_segment_name && (
-                                    <div className="mt-1.5 inline-block text-[10px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded border border-slate-200">
-                                      {offer.operator_segment_name}
                                     </div>
                                   )}
                                 </td>
 
-                                {/* Entitlement Cell */}
+                                {/* Wide Entitlement Cell */}
                                 <td
                                   onClick={() => setDetailOffer(offer)}
-                                  className={`border-r border-slate-300 px-3 py-3 align-top cursor-pointer text-xs leading-relaxed ${cellBg}`}
+                                  className={`border-r border-slate-300 px-2.5 py-1.5 align-top cursor-pointer text-[11px] xl:text-xs leading-snug break-words ${cellBg}`}
                                 >
-                                  {/* Pool Badge */}
                                   {offer.is_pool && (
-                                    <span className="inline-block bg-indigo-600 text-white text-[10px] font-bold px-1.5 py-0.5 rounded mb-1 mr-1">
-                                      POOL DATA 共享數據
+                                    <span className="inline-block bg-indigo-600 text-white text-[9px] font-bold px-1.5 py-0.2 rounded mr-1">
+                                      POOL DATA
                                     </span>
                                   )}
 
-                                  {/* Local Data + Network + FUP */}
                                   <div className="font-bold text-slate-900">
                                     {offer.local_data} ({offer.network_type})
                                     {offer.fup_speed ? ` ${offer.fup_speed}` : ''}
                                   </div>
 
-                                  {/* CBA Roaming */}
                                   {offer.cba_data && (
                                     <div className="text-slate-800">{offer.cba_data}</div>
                                   )}
 
-                                  {/* APAC / International Roaming */}
                                   {offer.apac_data && (
                                     <div className="text-slate-800">{offer.apac_data}</div>
                                   )}
 
-                                  {/* Included VAS */}
                                   {offer.vas && offer.vas.length > 0 && (
-                                    <div className="text-slate-700 mt-0.5">
+                                    <div className="text-slate-700">
                                       {offer.vas.join(' / ')}
                                     </div>
                                   )}
 
-                                  {/* Extra Premium Options */}
                                   {offer.premium_options && offer.premium_options.length > 0 && (
-                                    <div className="text-slate-900 font-medium mt-0.5">
+                                    <div className="text-slate-900 font-medium">
                                       {offer.premium_options.length === 1 ? (
                                         <span>{offer.premium_options[0]}</span>
                                       ) : (
-                                        <div className="mt-0.5">
+                                        <div>
                                           {offer.premium_options.map((opt, idx) => (
                                             <div key={idx}>
                                               {idx + 1}. {opt}
@@ -846,9 +1042,8 @@ export default function App() {
                                     </div>
                                   )}
 
-                                  {/* Red Highlight Promo Notes */}
                                   {offer.promo_red && (
-                                    <div className="text-[11px] font-bold text-red-600 mt-1 leading-snug">
+                                    <div className="text-[10px] xl:text-[11px] font-bold text-red-600 mt-0.5 leading-tight">
                                       {offer.promo_red}
                                     </div>
                                   )}
@@ -862,8 +1057,114 @@ export default function App() {
                   </tbody>
                 </table>
               </div>
-            )}
-          </div>
+            </div>
+          ) : (
+            /* ==========================================
+               MOBILE PORTRAIT RESPONSIVE CARD STREAM (1080px PORTRAIT)
+            ========================================== */
+            <div className="w-full space-y-4">
+              {matrixRows.map((row) => (
+                <section key={row.id} className="space-y-2.5">
+                  <div className="sticky top-11 z-10 bg-slate-800 text-white px-3.5 py-2 rounded-lg shadow-xs flex items-center justify-between">
+                    <span className="font-extrabold text-sm tracking-wide">
+                      價格區間：{row.label}
+                    </span>
+                    <span className="text-xs text-slate-300">
+                      {row.allOffersInBand.length} 個方案 (由平至貴)
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {row.allOffersInBand.map((offer) => {
+                      const op = operators.find((o) => o.id === offer.operator_id);
+                      const feeText =
+                        Number(offer.min_fee) === Number(offer.max_fee)
+                          ? `$${offer.min_fee}`
+                          : `$${offer.min_fee} - $${offer.max_fee}`;
+
+                      return (
+                        <div
+                          key={offer.id}
+                          onClick={() => setDetailOffer(offer)}
+                          className={`rounded-xl border shadow-xs overflow-hidden cursor-pointer transition active:scale-[0.99] ${
+                            offer.is_highlighted
+                              ? 'bg-yellow-200 border-amber-400'
+                              : 'bg-white border-slate-200'
+                          }`}
+                        >
+                          <div
+                            className="px-3.5 py-2 flex items-center justify-between border-b border-slate-200/70"
+                            style={{ backgroundColor: op?.color || '#e2e8f0' }}
+                          >
+                            <span className="font-black text-base text-slate-900">
+                              {op?.name}
+                            </span>
+                            <div className="text-right">
+                              <span
+                                className={`font-black text-lg ${
+                                  offer.is_highlighted ? 'text-red-600' : 'text-slate-900'
+                                }`}
+                              >
+                                {feeText}
+                              </span>
+                              <span className="text-xs text-slate-700 ml-1">/月</span>
+                            </div>
+                          </div>
+
+                          <div className="p-3.5 space-y-1.5 text-xs sm:text-sm">
+                            {offer.fee_note_red && (
+                              <div className="text-xs font-bold text-red-600">
+                                {offer.fee_note_red}
+                              </div>
+                            )}
+
+                            {offer.is_pool && (
+                              <span className="inline-block bg-indigo-600 text-white text-[10px] font-bold px-2 py-0.5 rounded">
+                                POOL DATA 共享數據
+                              </span>
+                            )}
+
+                            <div className="font-bold text-slate-900 text-sm sm:text-base">
+                              {offer.local_data} ({offer.network_type}){' '}
+                              {offer.fup_speed ? offer.fup_speed : ''}
+                            </div>
+
+                            {offer.cba_data && (
+                              <div className="text-slate-800">{offer.cba_data}</div>
+                            )}
+
+                            {offer.apac_data && (
+                              <div className="text-slate-800">{offer.apac_data}</div>
+                            )}
+
+                            {offer.vas && offer.vas.length > 0 && (
+                              <div className="text-slate-600 text-xs">
+                                增值服務：{offer.vas.join(' / ')}
+                              </div>
+                            )}
+
+                            {offer.premium_options && offer.premium_options.length > 0 && (
+                              <div className="text-slate-900 font-medium text-xs bg-slate-50/80 p-2 rounded-lg border border-slate-200/80">
+                                {offer.premium_options.map((opt, idx) => (
+                                  <div key={idx}>• {opt}</div>
+                                ))}
+                              </div>
+                            )}
+
+                            {offer.promo_red && (
+                              <div className="text-xs font-bold text-red-600 pt-0.5">
+                                {offer.promo_red}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))}
+            </div>
+          )}
         </main>
       )}
 
@@ -872,11 +1173,11 @@ export default function App() {
       ========================================== */}
       {detailOffer && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
           onClick={() => setDetailOffer(null)}
         >
           <div
-            className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             {(() => {
@@ -890,7 +1191,7 @@ export default function App() {
               return (
                 <>
                   <div
-                    className="px-6 py-4 flex items-center justify-between border-b border-slate-200"
+                    className="px-5 py-4 flex items-center justify-between border-b border-slate-200"
                     style={{ backgroundColor: op?.color || '#e2e8f0' }}
                   >
                     <div>
@@ -898,7 +1199,7 @@ export default function App() {
                         {op?.name} • {seg?.name}
                       </div>
                       <h3 className="text-lg font-black text-slate-900 mt-0.5">
-                        平均月費：{feeDisplay}
+                        平均月費(包括行政費)：{feeDisplay}
                       </h3>
                     </div>
                     <button
@@ -909,8 +1210,7 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="p-6 space-y-4 max-h-[75vh] overflow-y-auto text-sm">
-                    {/* Monthly Fee Breakdown */}
+                  <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto text-sm">
                     <div className="bg-amber-50 border border-amber-200 rounded-xl p-4">
                       <div className="flex items-center gap-1.5 font-bold text-amber-900 mb-1">
                         <FileText className="w-4 h-4" />
@@ -924,17 +1224,11 @@ export default function App() {
                           備註：{detailOffer.fee_note_red}
                         </p>
                       )}
-                      <div className="mt-2 text-xs text-slate-600">
-                        合約期：<strong>{detailOffer.contract_months || 24} 個月</strong>
-                        {detailOffer.operator_segment_name && (
-                          <span className="ml-3">
-                            該台原始客群名稱：<strong>{detailOffer.operator_segment_name}</strong>
-                          </span>
-                        )}
+                      <div className="mt-2 text-xs text-slate-700">
+                        可選合約期：<strong>{formatContracts(detailOffer)}</strong>
                       </div>
                     </div>
 
-                    {/* Data & Roaming Entitlement */}
                     <div className="space-y-2">
                       <h4 className="font-bold text-slate-900 flex items-center gap-1.5">
                         <Wifi className="w-4 h-4 text-sky-600" />
@@ -973,7 +1267,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Included VAS */}
                     {detailOffer.vas && detailOffer.vas.length > 0 && (
                       <div>
                         <h4 className="font-bold text-slate-900 flex items-center gap-1.5 mb-1.5">
@@ -993,7 +1286,6 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Extra Premium Options */}
                     {detailOffer.premium_options && detailOffer.premium_options.length > 0 && (
                       <div>
                         <h4 className="font-bold text-slate-900 flex items-center gap-1.5 mb-1.5">
@@ -1010,7 +1302,6 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Promo Red Notes */}
                     {detailOffer.promo_red && (
                       <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs font-bold text-red-700">
                         限時促銷備註：{detailOffer.promo_red}
@@ -1018,7 +1309,7 @@ export default function App() {
                     )}
                   </div>
 
-                  <div className="px-6 py-3 bg-slate-50 border-t border-slate-200 flex justify-end">
+                  <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end">
                     <button
                       onClick={() => setDetailOffer(null)}
                       className="px-4 py-2 bg-slate-900 text-white text-xs font-bold rounded-lg hover:bg-slate-800"
@@ -1037,102 +1328,91 @@ export default function App() {
           VIEW 3: BACK-END ADMIN MANAGEMENT PANEL
       ========================================== */}
       {activeView === 'admin' && canAccessAdmin && (
-        <main className="flex-1 max-w-6xl w-full mx-auto p-4 space-y-4">
-          {/* Admin Sub-navigation Tabs */}
-          <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-2 flex flex-wrap gap-2">
+        <main className="flex-1 max-w-7xl w-full mx-auto p-3 sm:p-5 space-y-4">
+          <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-2 flex flex-wrap gap-1.5 sm:gap-2">
             <button
               onClick={() => setAdminTab('offers')}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition ${
+              className={`inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold transition ${
                 adminTab === 'offers'
                   ? 'bg-slate-900 text-white'
                   : 'text-slate-600 hover:bg-slate-100'
               }`}
             >
               <Tag className="w-4 h-4" />
-              <span>3. 服務計劃 (Offers) 錄入</span>
+              <span>服務計劃 (Offers)</span>
             </button>
 
             {isAdmin && (
               <>
                 <button
                   onClick={() => setAdminTab('operators')}
-                  className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition ${
+                  className={`inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold transition ${
                     adminTab === 'operators'
                       ? 'bg-slate-900 text-white'
                       : 'text-slate-600 hover:bg-slate-100'
                   }`}
                 >
                   <Radio className="w-4 h-4" />
-                  <span>2A. 電訊商與銷售渠道</span>
+                  <span>電訊商與渠道</span>
                 </button>
 
                 <button
                   onClick={() => setAdminTab('segments')}
-                  className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition ${
+                  className={`inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold transition ${
                     adminTab === 'segments'
                       ? 'bg-slate-900 text-white'
                       : 'text-slate-600 hover:bg-slate-100'
                   }`}
                 >
                   <Layers className="w-4 h-4" />
-                  <span>2B. 統一 Target Segments</span>
+                  <span>Target Segments</span>
+                </button>
+
+                <button
+                  onClick={() => setAdminTab('ranges')}
+                  className={`inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold transition ${
+                    adminTab === 'ranges'
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-4 h-4" />
+                  <span>價錢 Range 設定</span>
                 </button>
 
                 <button
                   onClick={() => setAdminTab('users')}
-                  className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition ${
+                  className={`inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold transition ${
                     adminTab === 'users'
                       ? 'bg-slate-900 text-white'
                       : 'text-slate-600 hover:bg-slate-100'
                   }`}
                 >
                   <Users className="w-4 h-4" />
-                  <span>1. 登入帳號與權限</span>
+                  <span>帳號與權限</span>
                 </button>
               </>
             )}
           </div>
 
-          {/* ------------------------------------------
-              TAB A: OFFERS MANAGEMENT
-          ------------------------------------------ */}
+          {/* TAB A: OFFERS MANAGEMENT */}
           {adminTab === 'offers' && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
-                <h2 className="text-lg font-bold text-slate-900">服務計劃管理 ({offers.length})</h2>
+                <h2 className="text-base sm:text-lg font-bold text-slate-900">
+                  服務計劃管理 ({offers.length})
+                </h2>
                 <button
-                  onClick={() =>
-                    setEditingOffer({
-                      operator_id: operators[0]?.id || '',
-                      segment_id: segments[0]?.id || '',
-                      operator_segment_name: '',
-                      min_fee: 118,
-                      max_fee: 118,
-                      fee_note_red: '',
-                      fee_details: '',
-                      contract_months: 24,
-                      is_pool: false,
-                      network_type: '5G',
-                      local_data: '50GB',
-                      fup_speed: 'FUP 1Mbps',
-                      cba_data: '2GB CN&Mo',
-                      apac_data: '',
-                      vas: [],
-                      premium_options: [],
-                      promo_red: '',
-                      is_highlighted: false
-                    })
-                  }
-                  className="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white text-sm font-bold px-4 py-2 rounded-lg shadow-sm"
+                  onClick={openNewOfferForm}
+                  className="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white text-xs sm:text-sm font-bold px-3.5 sm:px-4 py-2 rounded-lg shadow-sm"
                 >
                   <Plus className="w-4 h-4" />
                   <span>新增服務計劃 Offer</span>
                 </button>
               </div>
 
-              {/* Offer Edit Modal / Form */}
               {editingOffer && (
-                <div className="bg-white rounded-xl shadow-md border-2 border-sky-500 p-6 space-y-4">
+                <div className="bg-white rounded-xl shadow-md border-2 border-sky-500 p-4 sm:p-6 space-y-4">
                   <div className="flex items-center justify-between border-b border-slate-200 pb-3">
                     <h3 className="font-bold text-base text-slate-900">
                       {editingOffer.id ? '編輯服務計劃' : '新增服務計劃'}
@@ -1153,8 +1433,9 @@ export default function App() {
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, operator_id: e.target.value })
                         }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
                       >
+                        <option value="">-- 請選擇電訊商 (Null) --</option>
                         {operators.map((op) => (
                           <option key={op.id} value={op.id}>
                             {op.name}
@@ -1172,7 +1453,7 @@ export default function App() {
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, segment_id: e.target.value })
                         }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
                       >
                         {segments.map((seg) => (
                           <option key={seg.id} value={seg.id}>
@@ -1184,12 +1465,12 @@ export default function App() {
 
                     <div>
                       <label className="block font-semibold text-slate-700 mb-1">
-                        該台原始客群名稱 (可選)
+                        該台原始客群名稱 (僅供後台備註)
                       </label>
                       <input
                         type="text"
                         placeholder="例：MNP 尊尚 / 雙11快閃"
-                        value={editingOffer.operator_segment_name}
+                        value={editingOffer.operator_segment_name || ''}
                         onChange={(e) =>
                           setEditingOffer({
                             ...editingOffer,
@@ -1202,10 +1483,11 @@ export default function App() {
 
                     <div>
                       <label className="block font-semibold text-slate-700 mb-1">
-                        最低平均月費 ($) *
+                        最低平均月費(包括行政費) ($) *
                       </label>
                       <input
                         type="number"
+                        placeholder="請輸入金額"
                         value={editingOffer.min_fee}
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, min_fee: e.target.value })
@@ -1216,10 +1498,11 @@ export default function App() {
 
                     <div>
                       <label className="block font-semibold text-slate-700 mb-1">
-                        最高平均月費 ($) *
+                        最高平均月費(包括行政費) ($)
                       </label>
                       <input
                         type="number"
+                        placeholder="若單一月費可留空"
                         value={editingOffer.max_fee}
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, max_fee: e.target.value })
@@ -1229,15 +1512,42 @@ export default function App() {
                     </div>
 
                     <div>
-                      <label className="block font-semibold text-slate-700 mb-1">合約期 (月)</label>
-                      <input
-                        type="number"
-                        value={editingOffer.contract_months}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, contract_months: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        合約期(月) (可多選)
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {CONTRACT_PRESETS.map((opt) => {
+                          const checked = (editingOffer.contract_options || []).includes(opt);
+                          return (
+                            <button
+                              key={opt}
+                              type="button"
+                              onClick={() => toggleContractOption(opt)}
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${
+                                checked
+                                  ? 'bg-slate-900 text-white border-slate-900'
+                                  : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                              }`}
+                            >
+                              {opt}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {(editingOffer.contract_options || []).includes('Other') && (
+                        <input
+                          type="text"
+                          placeholder="請輸入其他合約期 (例：48個月 / 無合約)"
+                          value={editingOffer.other_contract_text || ''}
+                          onChange={(e) =>
+                            setEditingOffer({
+                              ...editingOffer,
+                              other_contract_text: e.target.value
+                            })
+                          }
+                          className="mt-2 w-full border border-slate-300 rounded-lg px-3 py-1.5 text-xs"
+                        />
+                      )}
                     </div>
 
                     <div className="md:col-span-3">
@@ -1247,7 +1557,7 @@ export default function App() {
                       <input
                         type="text"
                         placeholder="例：(36mth -$20) 或 (Double 11 Offer) till 13/11/2026"
-                        value={editingOffer.fee_note_red}
+                        value={editingOffer.fee_note_red || ''}
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, fee_note_red: e.target.value })
                         }
@@ -1262,7 +1572,7 @@ export default function App() {
                       <textarea
                         rows={2}
                         placeholder="例：原價 $158，扣除每月 $30 回贈及免除 $18 行政費，平均月費 $110"
-                        value={editingOffer.fee_details}
+                        value={editingOffer.fee_details || ''}
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, fee_details: e.target.value })
                         }
@@ -1277,7 +1587,7 @@ export default function App() {
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, network_type: e.target.value })
                         }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
                       >
                         <option value="5G">5G</option>
                         <option value="4.5G 42Mbps">4.5G 42Mbps</option>
@@ -1292,7 +1602,7 @@ export default function App() {
                       <input
                         type="text"
                         placeholder="例：50GB 或 110GB"
-                        value={editingOffer.local_data}
+                        value={editingOffer.local_data || ''}
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, local_data: e.target.value })
                         }
@@ -1307,7 +1617,7 @@ export default function App() {
                       <input
                         type="text"
                         placeholder="例：FUP 1Mbps (留空代表無任用)"
-                        value={editingOffer.fup_speed}
+                        value={editingOffer.fup_speed || ''}
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, fup_speed: e.target.value })
                         }
@@ -1321,8 +1631,7 @@ export default function App() {
                       </label>
                       <input
                         type="text"
-                        placeholder="例：3GB CN&Mo"
-                        value={editingOffer.cba_data}
+                        value={editingOffer.cba_data || ''}
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, cba_data: e.target.value })
                         }
@@ -1337,7 +1646,7 @@ export default function App() {
                       <input
                         type="text"
                         placeholder="例：15Day APAC 或 2GB Global"
-                        value={editingOffer.apac_data}
+                        value={editingOffer.apac_data || ''}
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, apac_data: e.target.value })
                         }
@@ -1345,7 +1654,7 @@ export default function App() {
                       />
                     </div>
 
-                    <div className="flex flex-col justify-center gap-2 pt-4">
+                    <div className="flex flex-col justify-center gap-2 pt-2">
                       <label className="inline-flex items-center gap-2 cursor-pointer">
                         <input
                           type="checkbox"
@@ -1385,7 +1694,7 @@ export default function App() {
                         value={
                           Array.isArray(editingOffer.vas)
                             ? editingOffer.vas.join('\n')
-                            : editingOffer.vas
+                            : editingOffer.vas || ''
                         }
                         onChange={(e) => setEditingOffer({ ...editingOffer, vas: e.target.value })}
                         className="w-full border border-slate-300 rounded-lg px-3 py-2"
@@ -1402,7 +1711,7 @@ export default function App() {
                         value={
                           Array.isArray(editingOffer.premium_options)
                             ? editingOffer.premium_options.join('\n')
-                            : editingOffer.premium_options
+                            : editingOffer.premium_options || ''
                         }
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, premium_options: e.target.value })
@@ -1417,8 +1726,7 @@ export default function App() {
                       </label>
                       <textarea
                         rows={3}
-                        placeholder="例：Double 11 (extra 10GB Local + 1GB CN&Mo) till 15/11/2026"
-                        value={editingOffer.promo_red}
+                        value={editingOffer.promo_red || ''}
                         onChange={(e) =>
                           setEditingOffer({ ...editingOffer, promo_red: e.target.value })
                         }
@@ -1444,14 +1752,14 @@ export default function App() {
                 </div>
               )}
 
-              {/* Existing Offers Table */}
               <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-x-auto">
                 <table className="w-full text-left border-collapse text-sm">
                   <thead className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-600">
                     <tr>
                       <th className="p-3">電訊商</th>
                       <th className="p-3">統一 Segment</th>
-                      <th className="p-3">平均月費</th>
+                      <th className="p-3">平均月費(包行政費)</th>
+                      <th className="p-3">合約期</th>
                       <th className="p-3">數據內容</th>
                       <th className="p-3 text-right">操作</th>
                     </tr>
@@ -1476,7 +1784,12 @@ export default function App() {
                             <td className="p-3 text-slate-700">{seg?.name}</td>
                             <td className="p-3 font-bold text-slate-900">
                               ${off.min_fee}
-                              {Number(off.max_fee) > Number(off.min_fee) ? ` - $${off.max_fee}` : ''}
+                              {Number(off.max_fee) > Number(off.min_fee)
+                                ? ` - $${off.max_fee}`
+                                : ''}
+                            </td>
+                            <td className="p-3 text-xs text-slate-600">
+                              {formatContracts(off)}
                             </td>
                             <td className="p-3 text-xs text-slate-600">
                               {off.local_data} ({off.network_type}){' '}
@@ -1484,7 +1797,7 @@ export default function App() {
                             </td>
                             <td className="p-3 text-right space-x-2">
                               <button
-                                onClick={() => setEditingOffer(off)}
+                                onClick={() => openEditOfferForm(off)}
                                 className="p-1.5 text-sky-600 hover:bg-sky-50 rounded"
                               >
                                 <Edit2 className="w-4 h-4" />
@@ -1505,9 +1818,7 @@ export default function App() {
             </div>
           )}
 
-          {/* ------------------------------------------
-              TAB B: OPERATORS & CHANNELS
-          ------------------------------------------ */}
+          {/* TAB B: OPERATORS & CHANNELS */}
           {adminTab === 'operators' && isAdmin && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
@@ -1648,9 +1959,7 @@ export default function App() {
             </div>
           )}
 
-          {/* ------------------------------------------
-              TAB C: ALIGNED TARGET SEGMENTS
-          ------------------------------------------ */}
+          {/* TAB C: ALIGNED TARGET SEGMENTS */}
           {adminTab === 'segments' && isAdmin && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
@@ -1717,9 +2026,135 @@ export default function App() {
             </div>
           )}
 
-          {/* ------------------------------------------
-              TAB D: USERS & PERMISSIONS
-          ------------------------------------------ */}
+          {/* TAB D: CUSTOM PRICE RANGES SETTING */}
+          {adminTab === 'ranges' && isAdmin && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900">價錢 Range 區間設定</h2>
+                  <p className="text-xs text-slate-500">
+                    系統會按「最低平均月費」小於上限金額自動歸類到對應區間（例如上限填 100，則 $98 會歸入 &lt;$100）
+                  </p>
+                </div>
+                <button
+                  onClick={() =>
+                    setEditingRange({
+                      label: '',
+                      max_value: '',
+                      sort_order: priceRanges.length + 1
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white text-sm font-bold px-4 py-2 rounded-lg"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>新增價錢 Range</span>
+                </button>
+              </div>
+
+              {editingRange && (
+                <div className="bg-white rounded-xl shadow-md border-2 border-sky-500 p-5 space-y-4 text-sm">
+                  <h3 className="font-bold text-slate-900">
+                    {editingRange.id ? '編輯價錢 Range' : '新增價錢 Range'}
+                  </h3>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div>
+                      <label className="block font-semibold mb-1">區間顯示名稱 *</label>
+                      <input
+                        type="text"
+                        placeholder="例：<$120 或 $300+"
+                        value={editingRange.label}
+                        onChange={(e) =>
+                          setEditingRange({ ...editingRange, label: e.target.value })
+                        }
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">
+                        上限金額 ($) *（小於此數值歸入此區間）
+                      </label>
+                      <input
+                        type="number"
+                        placeholder="例：120（最高一級可填 999999）"
+                        value={editingRange.max_value}
+                        onChange={(e) =>
+                          setEditingRange({ ...editingRange, max_value: e.target.value })
+                        }
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">排序順序 (由小至大)</label>
+                      <input
+                        type="number"
+                        value={editingRange.sort_order}
+                        onChange={(e) =>
+                          setEditingRange({ ...editingRange, sort_order: e.target.value })
+                        }
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      onClick={() => setEditingRange(null)}
+                      className="px-4 py-2 border border-slate-300 rounded-lg"
+                    >
+                      取消
+                    </button>
+                    <button
+                      onClick={() => saveRange(editingRange)}
+                      className="px-4 py-2 bg-sky-600 text-white font-bold rounded-lg"
+                    >
+                      儲存區間
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-600">
+                    <tr>
+                      <th className="p-3">排序</th>
+                      <th className="p-3">區間顯示標籤 (Range)</th>
+                      <th className="p-3">歸類條件</th>
+                      <th className="p-3 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {priceRanges.map((pr) => (
+                      <tr key={pr.id} className="hover:bg-slate-50">
+                        <td className="p-3 font-mono text-slate-500">{pr.sort_order}</td>
+                        <td className="p-3 font-bold text-slate-900">{pr.label}</td>
+                        <td className="p-3 text-slate-600">
+                          {Number(pr.max_value) >= 999999
+                            ? '其餘所有較高月費'
+                            : `最低月費 < $${pr.max_value}`}
+                        </td>
+                        <td className="p-3 text-right space-x-2">
+                          <button
+                            onClick={() => setEditingRange(pr)}
+                            className="p-1.5 text-sky-600 hover:bg-sky-50 rounded"
+                          >
+                            <Edit2 className="w-4 h-4" />
+                          </button>
+                          <button
+                            onClick={() => deleteRange(pr.id)}
+                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* TAB E: USERS & PERMISSIONS */}
           {adminTab === 'users' && isAdmin && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
@@ -1778,7 +2213,7 @@ export default function App() {
                       <select
                         value={editingUser.role}
                         onChange={(e) => setEditingUser({ ...editingUser, role: e.target.value })}
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
                       >
                         <option value="admin">Admin (全權限管理員)</option>
                         <option value="editor">Editor (可新增/修改 Offer)</option>
@@ -1803,7 +2238,7 @@ export default function App() {
                 </div>
               )}
 
-              <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+              <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-600">
                     <tr>
