@@ -23,7 +23,11 @@ import {
   FileText,
   SlidersHorizontal,
   LayoutGrid,
-  Table as TableIcon
+  Table as TableIcon,
+  Clock,
+  Ban,
+  Download,
+  Store
 } from 'lucide-react';
 
 // ==========================================
@@ -45,6 +49,57 @@ const DEFAULT_RANGES = [
 ];
 
 const CONTRACT_PRESETS = ['6', '12', '24', '30', '36', 'Other'];
+const SALES_CHANNELS = ['門市', '直銷', '網上商店'];
+
+// Helper: Format Timestamp cleanly (YYYY-MM-DD HH:mm)
+const formatDateTime = (isoString) => {
+  if (!isoString) return '-';
+  const d = new Date(isoString);
+  if (Number.isNaN(d.getTime())) return '-';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
+};
+
+// Helper: Escape HTML for clean Excel XML/HTML Spreadsheet Export
+const escapeHtml = (str) =>
+  String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+// Helper: Trigger Download of .xls file compatible with MS Excel / WPS / Numbers
+const downloadExcelHtml = (filename, tableHtml) => {
+  const fullHtml = `
+    <html xmlns:o="urn:schemas-microsoft-com:office:office"
+          xmlns:x="urn:schemas-microsoft-com:office:excel"
+          xmlns:w="urn:schemas-microsoft-com:office:word"
+          xmlns="http://www.w3.org/TR/REC-html40">
+    <head>
+      <meta charset="UTF-8" />
+      <style>
+        table { border-collapse: collapse; font-family: Arial, "Microsoft JhengHei", sans-serif; font-size: 11pt; }
+        th, td { border: 1px solid #94a3b8; padding: 6px 8px; vertical-align: top; }
+        th { background-color: #e2e8f0; font-weight: bold; text-align: center; }
+      </style>
+    </head>
+    <body>${tableHtml}</body>
+    </html>
+  `;
+  const blob = new Blob(['\ufeff', fullHtml], {
+    type: 'application/vnd.ms-excel;charset=utf-8'
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+};
 
 export default function App() {
   // Auth State
@@ -79,9 +134,17 @@ export default function App() {
   // Front-end Filter State
   const [selectedSegmentId, setSelectedSegmentId] = useState('');
   const [selectedOperatorIds, setSelectedOperatorIds] = useState([]);
+  const [selectedChannelFilter, setSelectedChannelFilter] = useState('ALL');
+
+  // Backend Offers Status Filter ('ALL' | 'Active' | 'Expired')
+  const [adminStatusFilter, setAdminStatusFilter] = useState('ALL');
 
   // Pop-up Detail Modal State
   const [detailOffer, setDetailOffer] = useState(null);
+
+  // Quick-Edit Modal State (for editing directly from Result page)
+  const [editingOffer, setEditingOffer] = useState(null);
+  const [isQuickModalEdit, setIsQuickModalEdit] = useState(false);
 
   // Override Vite's default #root max-width: 1280px so 1080p uses 100% full width
   useEffect(() => {
@@ -135,7 +198,13 @@ export default function App() {
       setUsers(uRes.data || []);
       setOperators(opRes.data || []);
       setSegments(segRes.data || []);
-      setOffers(offRes.data || []);
+      setOffers(
+        (offRes.data || []).map((o) => ({
+          ...o,
+          status: o.status || 'Active',
+          sales_channel: SALES_CHANNELS.includes(o.sales_channel) ? o.sales_channel : '網上商店'
+        }))
+      );
 
       if (!rangeRes.error && rangeRes.data && rangeRes.data.length > 0) {
         setPriceRanges(
@@ -220,7 +289,7 @@ export default function App() {
   };
 
   // ==========================================
-  // FRONT-END MATRIX COMPUTATION
+  // FRONT-END MATRIX COMPUTATION (ACTIVE OFFERS ONLY)
   // ==========================================
   const activeOperators = useMemo(() => {
     return operators.filter((op) => selectedOperatorIds.includes(op.id));
@@ -229,12 +298,19 @@ export default function App() {
   const filteredOffers = useMemo(() => {
     return offers
       .filter((off) => {
+        if ((off.status || 'Active') !== 'Active') return false;
         if (selectedSegmentId && off.segment_id !== selectedSegmentId) return false;
         if (!selectedOperatorIds.includes(off.operator_id)) return false;
+        if (
+          selectedChannelFilter !== 'ALL' &&
+          (off.sales_channel || '網上商店') !== selectedChannelFilter
+        ) {
+          return false;
+        }
         return true;
       })
       .sort((a, b) => Number(a.min_fee) - Number(b.min_fee));
-  }, [offers, selectedSegmentId, selectedOperatorIds]);
+  }, [offers, selectedSegmentId, selectedOperatorIds, selectedChannelFilter]);
 
   const matrixRows = useMemo(() => {
     const bandMap = new Map();
@@ -282,6 +358,196 @@ export default function App() {
         .join(' / ');
     }
     return offer.contract_months ? `${offer.contract_months}個月` : '24個月';
+  };
+
+  // ==========================================
+  // EXCEL EXPORT HANDLERS
+  // ==========================================
+
+  // Export Result Page Matrix to Excel (without Sales Channel inside Entitlement)
+  const exportResultMatrixToExcel = () => {
+    const segObj = segments.find((s) => s.id === selectedSegmentId);
+    const segName = segObj ? segObj.name : 'All_Segments';
+    const dateStamp = new Date().toISOString().slice(0, 10);
+
+    let html = `
+      <table>
+        <tr>
+          <th colspan="${1 + activeOperators.length * 2}" style="background-color:#0f172a;color:#ffffff;font-size:13pt;text-align:left;">
+            HK Mobile Plan Matrix — Target Segment: ${escapeHtml(segName)} (Channel: ${escapeHtml(
+      selectedChannelFilter === 'ALL' ? '全部渠道' : selectedChannelFilter
+    )}) | 匯出日期: ${dateStamp}
+          </th>
+        </tr>
+        <tr>
+          <th rowspan="2">Range (由平至貴)</th>
+          ${activeOperators
+            .map(
+              (op) =>
+                `<th colspan="2" style="background-color:${escapeHtml(
+                  op.color || '#e2e8f0'
+                )};">${escapeHtml(op.name)}</th>`
+            )
+            .join('')}
+        </tr>
+        <tr>
+          ${activeOperators
+            .map(
+              (op) => `
+              <th style="background-color:${escapeHtml(op.color || '#f1f5f9')};">Monthly Fee</th>
+              <th style="background-color:${escapeHtml(op.color || '#f1f5f9')};">Entitlement</th>
+            `
+            )
+            .join('')}
+        </tr>
+    `;
+
+    matrixRows.forEach((row) => {
+      const maxStack = Math.max(
+        1,
+        ...activeOperators.map((op) => (row.byOperator[op.id] || []).length)
+      );
+
+      for (let stackIdx = 0; stackIdx < maxStack; stackIdx++) {
+        html += '<tr>';
+        if (stackIdx === 0) {
+          html += `<td rowspan="${maxStack}" style="font-weight:bold;text-align:center;vertical-align:middle;background-color:#f8fafc;">${escapeHtml(
+            row.label
+          )}</td>`;
+        }
+
+        activeOperators.forEach((op) => {
+          const offer = (row.byOperator[op.id] || [])[stackIdx];
+          if (!offer) {
+            html += '<td></td><td></td>';
+            return;
+          }
+
+          const feeText =
+            Number(offer.min_fee) === Number(offer.max_fee)
+              ? `$${offer.min_fee}`
+              : `$${offer.min_fee}-$${offer.max_fee}`;
+
+          const bgStyle = offer.is_highlighted ? 'background-color:#fde047;' : '';
+
+          const feeCellLines = [
+            `<strong>${escapeHtml(feeText)}</strong>`,
+            offer.fee_note_red
+              ? `<span style="color:#dc2626;font-weight:bold;">${escapeHtml(
+                  offer.fee_note_red
+                )}</span>`
+              : ''
+          ].filter(Boolean);
+
+          const entLines = [
+            offer.is_pool ? '<strong>[POOL DATA]</strong>' : '',
+            `<strong>${escapeHtml(offer.local_data)} (${escapeHtml(offer.network_type)})${
+              offer.fup_speed ? ` ${escapeHtml(offer.fup_speed)}` : ''
+            }</strong>`,
+            offer.cba_data ? escapeHtml(offer.cba_data) : '',
+            offer.apac_data ? escapeHtml(offer.apac_data) : '',
+            offer.vas && offer.vas.length > 0 ? escapeHtml(offer.vas.join(' / ')) : '',
+            ...(offer.premium_options || []).map((p, i) =>
+              offer.premium_options.length > 1 ? `${i + 1}. ${escapeHtml(p)}` : escapeHtml(p)
+            ),
+            offer.promo_red
+              ? `<span style="color:#dc2626;font-weight:bold;">${escapeHtml(
+                  offer.promo_red
+                )}</span>`
+              : ''
+          ].filter(Boolean);
+
+          html += `<td style="${bgStyle}">${feeCellLines.join('<br/>')}</td>`;
+          html += `<td style="${bgStyle}">${entLines.join('<br/>')}</td>`;
+        });
+
+        html += '</tr>';
+      }
+    });
+
+    html += '</table>';
+    downloadExcelHtml(`HK_Mobile_Matrix_${segName}_${dateStamp}.xls`, html);
+  };
+
+  // Export Backend Offers List to Excel
+  const exportBackendOffersToExcel = () => {
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const listToExport = offers
+      .filter((o) =>
+        adminStatusFilter === 'ALL' ? true : (o.status || 'Active') === adminStatusFilter
+      )
+      .sort((a, b) => Number(a.min_fee) - Number(b.min_fee));
+
+    let html = `
+      <table>
+        <tr>
+          <th>Offer ID</th>
+          <th>Status</th>
+          <th>電訊商 (Operator)</th>
+          <th>Target Segment</th>
+          <th>原始客群備註</th>
+          <th>銷售渠道 (Sales Channel)</th>
+          <th>最低平均月費 ($)</th>
+          <th>最高平均月費 ($)</th>
+          <th>月費紅字備註</th>
+          <th>月費計算明細</th>
+          <th>合約期</th>
+          <th>網絡制式</th>
+          <th>本地數據</th>
+          <th>FUP 速度</th>
+          <th>中澳漫遊</th>
+          <th>亞太/國際漫遊</th>
+          <th>Pool Data</th>
+          <th>Included VAS</th>
+          <th>Extra Premium</th>
+          <th>促銷紅字重點</th>
+          <th>黃底重點</th>
+          <th>Create Date</th>
+          <th>Modify Date</th>
+          <th>Expired Date</th>
+        </tr>
+    `;
+
+    listToExport.forEach((off) => {
+      const op = operators.find((o) => o.id === off.operator_id);
+      const seg = segments.find((s) => s.id === off.segment_id);
+      const isExpired = (off.status || 'Active') === 'Expired';
+      const statusStyle = isExpired
+        ? 'background-color:#fee2e2;color:#b91c1c;font-weight:bold;'
+        : 'background-color:#dcfce7;color:#15803d;font-weight:bold;';
+
+      html += `
+        <tr>
+          <td>${escapeHtml(off.id)}</td>
+          <td style="${statusStyle}">${escapeHtml(off.status || 'Active')}</td>
+          <td>${escapeHtml(op?.name || off.operator_id)}</td>
+          <td>${escapeHtml(seg?.name || off.segment_id)}</td>
+          <td>${escapeHtml(off.operator_segment_name || '')}</td>
+          <td>${escapeHtml(off.sales_channel || '網上商店')}</td>
+          <td>${escapeHtml(off.min_fee)}</td>
+          <td>${escapeHtml(off.max_fee)}</td>
+          <td>${escapeHtml(off.fee_note_red || '')}</td>
+          <td>${escapeHtml(off.fee_details || '')}</td>
+          <td>${escapeHtml(formatContracts(off))}</td>
+          <td>${escapeHtml(off.network_type || '')}</td>
+          <td>${escapeHtml(off.local_data || '')}</td>
+          <td>${escapeHtml(off.fup_speed || '')}</td>
+          <td>${escapeHtml(off.cba_data || '')}</td>
+          <td>${escapeHtml(off.apac_data || '')}</td>
+          <td>${off.is_pool ? 'Yes' : 'No'}</td>
+          <td>${escapeHtml((off.vas || []).join(' / '))}</td>
+          <td>${escapeHtml((off.premium_options || []).join(' ; '))}</td>
+          <td>${escapeHtml(off.promo_red || '')}</td>
+          <td>${off.is_highlighted ? 'Yes' : 'No'}</td>
+          <td>${escapeHtml(formatDateTime(off.created_at))}</td>
+          <td>${escapeHtml(formatDateTime(off.updated_at))}</td>
+          <td>${escapeHtml(formatDateTime(off.expired_at))}</td>
+        </tr>
+      `;
+    });
+
+    html += '</table>';
+    downloadExcelHtml(`HK_Mobile_Offers_Master_${dateStamp}.xls`, html);
   };
 
   // ==========================================
@@ -336,12 +602,6 @@ export default function App() {
         id: newId,
         name: opData.name.trim(),
         color: opData.color || '#93c5fd',
-        channels: Array.isArray(opData.channels)
-          ? opData.channels
-          : String(opData.channels || '')
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean),
         notes: opData.notes || ''
       };
       const { error } = await supabase.from('operators').upsert(payload);
@@ -448,33 +708,37 @@ export default function App() {
   };
 
   // --- 3. OFFERS ---
-  const [editingOffer, setEditingOffer] = useState(null);
-
   const openNewOfferForm = () => {
+    setIsQuickModalEdit(false);
     setEditingOffer({
-      operator_id: '', // Default Null
+      operator_id: '',
       segment_id: segments[0]?.id || '',
       operator_segment_name: '',
-      min_fee: '', // No default
-      max_fee: '', // No default
+      sales_channel: '網上商店',
+      status: 'Active',
+      created_at: null,
+      updated_at: null,
+      expired_at: null,
+      min_fee: '',
+      max_fee: '',
       fee_note_red: '',
       fee_details: '',
-      contract_options: ['24'], // Default 24
+      contract_options: ['24'],
       other_contract_text: '',
       is_pool: false,
       network_type: '5G',
       local_data: '50GB',
       fup_speed: 'FUP 1Mbps',
-      cba_data: '3GB 中澳', // Default 3GB 中澳
+      cba_data: '3GB 中澳',
       apac_data: '',
       vas: [],
       premium_options: [],
-      promo_red: '雙11(額外每 10GB 香港 + 1GB 中澳) Till 26年11月15日',
+      promo_red: '',
       is_highlighted: false
     });
   };
 
-  const openEditOfferForm = (off) => {
+  const openEditOfferForm = (off, asQuickModal = false) => {
     const existingContracts =
       Array.isArray(off.contract_options) && off.contract_options.length > 0
         ? off.contract_options
@@ -488,8 +752,12 @@ export default function App() {
       standardSet.includes(String(c)) ? String(c) : 'Other'
     );
 
+    setIsQuickModalEdit(asQuickModal);
     setEditingOffer({
       ...off,
+      status: off.status || 'Active',
+      sales_channel: SALES_CHANNELS.includes(off.sales_channel) ? off.sales_channel : '網上商店',
+      promo_red: off.promo_red || '',
       contract_options: Array.from(new Set(normalizedOptions)),
       other_contract_text: customItems.join(', ')
     });
@@ -509,6 +777,10 @@ export default function App() {
       alert('請先選擇電訊商！');
       return;
     }
+    if (!SALES_CHANNELS.includes(offData.sales_channel)) {
+      alert('請選擇銷售渠道（門市 / 直銷 / 網上商店）！');
+      return;
+    }
     if (offData.min_fee === '' || offData.min_fee === null) {
       alert('請填寫最低平均月費(包括行政費)！');
       return;
@@ -516,6 +788,9 @@ export default function App() {
 
     setIsLoading(true);
     try {
+      const nowIso = new Date().toISOString();
+      const isCreating = !offData.id;
+
       const minVal = Number(offData.min_fee);
       const maxVal =
         offData.max_fee === '' || offData.max_fee === null ? minVal : Number(offData.max_fee);
@@ -533,11 +808,28 @@ export default function App() {
 
       const firstNumericContract = finalContracts.find((c) => /^\d+$/.test(String(c)));
 
+      const finalStatus = offData.status || 'Active';
+      const createdAt = isCreating ? nowIso : offData.created_at || nowIso;
+      const updatedAt = nowIso;
+      let expiredAt = offData.expired_at || null;
+      if (finalStatus === 'Expired' && !expiredAt) {
+        expiredAt = nowIso;
+      } else if (finalStatus === 'Active') {
+        expiredAt = null;
+      }
+
+      const trimmedPromoRed = (offData.promo_red || '').trim();
+
       const payload = {
         id: offData.id || `off_${Date.now()}`,
         operator_id: offData.operator_id,
         segment_id: offData.segment_id,
         operator_segment_name: offData.operator_segment_name || '',
+        sales_channel: offData.sales_channel,
+        status: finalStatus,
+        created_at: createdAt,
+        updated_at: updatedAt,
+        expired_at: expiredAt,
         min_fee: minVal,
         max_fee: maxVal,
         fee_note_red: offData.fee_note_red || '',
@@ -562,7 +854,7 @@ export default function App() {
               .split('\n')
               .map((s) => s.trim())
               .filter(Boolean),
-        promo_red: offData.promo_red || '',
+        promo_red: trimmedPromoRed ? trimmedPromoRed : null,
         is_highlighted: Boolean(offData.is_highlighted)
       };
 
@@ -570,8 +862,33 @@ export default function App() {
       if (error) throw error;
       await fetchAllData();
       setEditingOffer(null);
+      setIsQuickModalEdit(false);
     } catch (err) {
       alert('儲存服務計劃失敗：' + err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const markOfferAsExpired = async (off) => {
+    if (!window.confirm('確定將此服務計劃設為 Expired（過期）？系統將即時記錄過期時間，並從前端一覽表隱藏。')) {
+      return;
+    }
+    setIsLoading(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const { error } = await supabase
+        .from('offers')
+        .update({
+          status: 'Expired',
+          expired_at: nowIso,
+          updated_at: nowIso
+        })
+        .eq('id', off.id);
+      if (error) throw error;
+      await fetchAllData();
+    } catch (err) {
+      alert('更新狀態失敗：' + err.message);
     } finally {
       setIsLoading(false);
     }
@@ -589,6 +906,425 @@ export default function App() {
     } finally {
       setIsLoading(false);
     }
+  };
+
+  // ==========================================
+  // REUSABLE OFFER FORM RENDERER
+  // ==========================================
+  const renderOfferEditorForm = () => {
+    if (!editingOffer) return null;
+
+    return (
+      <div className="bg-white rounded-xl shadow-xl border-2 border-sky-500 p-4 sm:p-6 space-y-4">
+        <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+          <div>
+            <h3 className="font-bold text-base text-slate-900">
+              {editingOffer.id ? '編輯服務計劃' : '新增服務計劃'}
+            </h3>
+            {editingOffer.id && (
+              <div className="flex flex-wrap gap-3 text-[11px] text-slate-500 mt-1">
+                <span>建立時間: {formatDateTime(editingOffer.created_at)}</span>
+                <span>最後修改: {formatDateTime(editingOffer.updated_at)}</span>
+                {editingOffer.expired_at && (
+                  <span className="text-rose-600 font-semibold">
+                    過期時間: {formatDateTime(editingOffer.expired_at)}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+          <button
+            onClick={() => {
+              setEditingOffer(null);
+              setIsQuickModalEdit(false);
+            }}
+            className="text-slate-400 hover:text-slate-700"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-sm">
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              計劃狀態 (Status) *
+            </label>
+            <select
+              value={editingOffer.status || 'Active'}
+              onChange={(e) => {
+                const nextStatus = e.target.value;
+                setEditingOffer({
+                  ...editingOffer,
+                  status: nextStatus,
+                  expired_at:
+                    nextStatus === 'Expired'
+                      ? editingOffer.expired_at || new Date().toISOString()
+                      : null
+                });
+              }}
+              className={`w-full border rounded-lg px-3 py-2 font-bold ${
+                (editingOffer.status || 'Active') === 'Active'
+                  ? 'border-emerald-400 bg-emerald-50 text-emerald-800'
+                  : 'border-rose-400 bg-rose-50 text-rose-800'
+              }`}
+            >
+              <option value="Active">Active (有效 - 顯示於一覽表)</option>
+              <option value="Expired">Expired (已過期 - 隱藏)</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">電訊商 *</label>
+            <select
+              value={editingOffer.operator_id}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, operator_id: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
+            >
+              <option value="">-- 請選擇電訊商 (Null) --</option>
+              {operators.map((op) => (
+                <option key={op.id} value={op.id}>
+                  {op.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              統一 Target Segment *
+            </label>
+            <select
+              value={editingOffer.segment_id}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, segment_id: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
+            >
+              {segments.map((seg) => (
+                <option key={seg.id} value={seg.id}>
+                  {seg.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              銷售渠道 (Sales Channel - 限單選) *
+            </label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {SALES_CHANNELS.map((ch) => {
+                const selected = (editingOffer.sales_channel || '網上商店') === ch;
+                return (
+                  <button
+                    key={ch}
+                    type="button"
+                    onClick={() => setEditingOffer({ ...editingOffer, sales_channel: ch })}
+                    className={`py-2 px-1.5 rounded-lg text-xs font-bold border transition text-center ${
+                      selected
+                        ? 'bg-sky-600 text-white border-sky-600 shadow-xs'
+                        : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    {ch}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              最低平均月費(包括行政費) ($) *
+            </label>
+            <input
+              type="number"
+              placeholder="請輸入金額"
+              value={editingOffer.min_fee}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, min_fee: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              最高平均月費(包括行政費) ($)
+            </label>
+            <input
+              type="number"
+              placeholder="若單一月費可留空"
+              value={editingOffer.max_fee}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, max_fee: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <label className="block font-semibold text-slate-700 mb-1">
+              合約期(月) (可多選)
+            </label>
+            <div className="flex flex-wrap gap-1.5">
+              {CONTRACT_PRESETS.map((opt) => {
+                const checked = (editingOffer.contract_options || []).includes(opt);
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() => toggleContractOption(opt)}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${
+                      checked
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    {opt}
+                  </button>
+                );
+              })}
+            </div>
+            {(editingOffer.contract_options || []).includes('Other') && (
+              <input
+                type="text"
+                placeholder="請輸入其他合約期 (例：48個月 / 無合約)"
+                value={editingOffer.other_contract_text || ''}
+                onChange={(e) =>
+                  setEditingOffer({
+                    ...editingOffer,
+                    other_contract_text: e.target.value
+                  })
+                }
+                className="mt-2 w-full border border-slate-300 rounded-lg px-3 py-1.5 text-xs"
+              />
+            )}
+          </div>
+
+          <div className="md:col-span-2">
+            <label className="block font-semibold text-slate-700 mb-1">
+              該台原始客群名稱 (僅供後台備註)
+            </label>
+            <input
+              type="text"
+              placeholder="例：MNP 尊尚 / 雙11快閃"
+              value={editingOffer.operator_segment_name || ''}
+              onChange={(e) =>
+                setEditingOffer({
+                  ...editingOffer,
+                  operator_segment_name: e.target.value
+                })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <label className="block font-semibold text-slate-700 mb-1">
+              月費紅字簡短備註 (直接顯示於一覽表月費下方)
+            </label>
+            <input
+              type="text"
+              placeholder="例：(36mth -$20) 或 (Double 11 Offer) till 13/11/2026"
+              value={editingOffer.fee_note_red || ''}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, fee_note_red: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div className="md:col-span-4">
+            <label className="block font-semibold text-slate-700 mb-1">
+              平均月費詳細計算明細 (點擊 Pop-up 視窗顯示)
+            </label>
+            <textarea
+              rows={2}
+              placeholder="例：原價 $158，扣除每月 $30 回贈及免除 $18 行政費，平均月費 $110"
+              value={editingOffer.fee_details || ''}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, fee_details: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">網絡制式</label>
+            <select
+              value={editingOffer.network_type}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, network_type: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
+            >
+              <option value="5G">5G</option>
+              <option value="4.5G 42Mbps">4.5G 42Mbps</option>
+              <option value="4G">4G</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">本地數據用量</label>
+            <input
+              type="text"
+              placeholder="例：50GB 或 110GB"
+              value={editingOffer.local_data || ''}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, local_data: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              其後任用速度 (FUP)
+            </label>
+            <input
+              type="text"
+              placeholder="例：FUP 1Mbps (留空代表無任用)"
+              value={editingOffer.fup_speed || ''}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, fup_speed: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              大灣區 / 中澳漫遊數據
+            </label>
+            <input
+              type="text"
+              value={editingOffer.cba_data || ''}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, cba_data: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <label className="block font-semibold text-slate-700 mb-1">
+              亞太 / 國際漫遊數據
+            </label>
+            <input
+              type="text"
+              placeholder="例：15Day APAC 或 2GB Global"
+              value={editingOffer.apac_data || ''}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, apac_data: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div className="md:col-span-2 flex flex-wrap items-center gap-4 pt-4">
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editingOffer.is_pool}
+                onChange={(e) =>
+                  setEditingOffer({ ...editingOffer, is_pool: e.target.checked })
+                }
+                className="rounded text-indigo-600"
+              />
+              <span className="font-semibold text-indigo-800">
+                Pool Data (本地與漫遊共享流量)
+              </span>
+            </label>
+
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editingOffer.is_highlighted}
+                onChange={(e) =>
+                  setEditingOffer({ ...editingOffer, is_highlighted: e.target.checked })
+                }
+                className="rounded text-amber-500"
+              />
+              <span className="font-semibold text-amber-800">
+                黃底重點突顯 (限時快閃 Offer)
+              </span>
+            </label>
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              Included VAS (每行一項)
+            </label>
+            <textarea
+              rows={3}
+              placeholder="來電顯示&#10;留言信箱"
+              value={
+                Array.isArray(editingOffer.vas)
+                  ? editingOffer.vas.join('\n')
+                  : editingOffer.vas || ''
+              }
+              onChange={(e) => setEditingOffer({ ...editingOffer, vas: e.target.value })}
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              Extra Premium 禮品/多選優惠 (每行一項)
+            </label>
+            <textarea
+              rows={3}
+              placeholder="1,000 HS Coupon&#10;$500 Handset Voucher"
+              value={
+                Array.isArray(editingOffer.premium_options)
+                  ? editingOffer.premium_options.join('\n')
+                  : editingOffer.premium_options || ''
+              }
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, premium_options: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <label className="block font-semibold text-slate-700 mb-1">
+              促銷紅字重點 (顯示於 Entitlement 底部，留空為 Null)
+            </label>
+            <textarea
+              rows={3}
+              placeholder="Null (無特別紅字重點可留空)"
+              value={editingOffer.promo_red || ''}
+              onChange={(e) =>
+                setEditingOffer({ ...editingOffer, promo_red: e.target.value })
+              }
+              className="w-full border border-slate-300 rounded-lg px-3 py-2"
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+          <button
+            onClick={() => {
+              setEditingOffer(null);
+              setIsQuickModalEdit(false);
+            }}
+            className="px-4 py-2 border border-slate-300 rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            取消
+          </button>
+          <button
+            onClick={() => saveOffer(editingOffer)}
+            className="px-5 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-sm font-bold"
+          >
+            儲存至雲端
+          </button>
+        </div>
+      </div>
+    );
   };
 
   // ==========================================
@@ -709,7 +1445,11 @@ export default function App() {
             {/* View Switcher */}
             <nav className="flex items-center bg-slate-800 p-0.5 rounded-lg">
               <button
-                onClick={() => setActiveView('matrix')}
+                onClick={() => {
+                  setActiveView('matrix');
+                  setEditingOffer(null);
+                  setIsQuickModalEdit(false);
+                }}
                 className={`px-3 py-1 rounded-md text-xs font-medium transition ${
                   activeView === 'matrix'
                     ? 'bg-sky-500 text-white shadow'
@@ -720,7 +1460,11 @@ export default function App() {
               </button>
               {canAccessAdmin && (
                 <button
-                  onClick={() => setActiveView('admin')}
+                  onClick={() => {
+                    setActiveView('admin');
+                    setEditingOffer(null);
+                    setIsQuickModalEdit(false);
+                  }}
                   className={`px-3 py-1 rounded-md text-xs font-medium transition ${
                     activeView === 'admin'
                       ? 'bg-sky-500 text-white shadow'
@@ -762,26 +1506,45 @@ export default function App() {
       </header>
 
       {/* ==========================================
-          VIEW 2: TRUE FULL-SCREEN 1080P & MOBILE PORTRAIT VIEWER
+          VIEW 2: TRUE FULL-SCREEN 1080P & MOBILE PORTRAIT VIEWER (ACTIVE ONLY)
       ========================================== */}
       {activeView === 'matrix' && (
         <main className="flex-1 w-full px-1.5 sm:px-2.5 py-2 space-y-2">
           {/* SLIM SINGLE-LINE COMPACT FILTER BAR */}
-          <div className="w-full bg-white rounded-lg shadow-xs border border-slate-200 px-3 py-2 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
-            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 sm:gap-4">
+          <div className="w-full bg-white rounded-lg shadow-xs border border-slate-200 px-3 py-2 flex flex-col xl:flex-row xl:items-center justify-between gap-2">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 sm:gap-3.5">
               {/* Target Segment Selector */}
-              <div className="flex items-center gap-2 w-full sm:w-auto">
+              <div className="flex items-center gap-1.5 w-full sm:w-auto">
                 <label className="text-xs font-bold uppercase text-slate-500 whitespace-nowrap">
-                  Target Segment:
+                  Segment:
                 </label>
                 <select
                   value={selectedSegmentId}
                   onChange={(e) => setSelectedSegmentId(e.target.value)}
-                  className="flex-1 sm:flex-initial bg-slate-50 border border-slate-300 text-slate-900 text-xs sm:text-sm font-bold rounded-md px-2.5 py-1 focus:ring-2 focus:ring-sky-500 outline-none sm:min-w-[210px]"
+                  className="flex-1 sm:flex-initial bg-slate-50 border border-slate-300 text-slate-900 text-xs sm:text-sm font-bold rounded-md px-2.5 py-1 focus:ring-2 focus:ring-sky-500 outline-none sm:min-w-[180px]"
                 >
                   {segments.map((seg) => (
                     <option key={seg.id} value={seg.id}>
                       {seg.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Sales Channel Filter */}
+              <div className="flex items-center gap-1.5">
+                <label className="text-xs font-bold uppercase text-slate-500 whitespace-nowrap">
+                  渠道:
+                </label>
+                <select
+                  value={selectedChannelFilter}
+                  onChange={(e) => setSelectedChannelFilter(e.target.value)}
+                  className="bg-slate-50 border border-slate-300 text-slate-900 text-xs font-bold rounded-md px-2 py-1 focus:ring-2 focus:ring-sky-500 outline-none"
+                >
+                  <option value="ALL">全部渠道</option>
+                  {SALES_CHANNELS.map((ch) => (
+                    <option key={ch} value={ch}>
+                      {ch}
                     </option>
                   ))}
                 </select>
@@ -811,12 +1574,22 @@ export default function App() {
               </div>
             </div>
 
-            {/* Right Controls: Display Layout Switcher & Hint */}
-            <div className="flex flex-wrap items-center justify-between lg:justify-end gap-3 pt-1.5 lg:pt-0 border-t lg:border-t-0 border-slate-100">
-              <div className="text-[11px] text-slate-500 flex items-center gap-1">
+            {/* Right Controls: Export Excel, Layout Switcher & Hint */}
+            <div className="flex flex-wrap items-center justify-between xl:justify-end gap-2.5 pt-1.5 xl:pt-0 border-t xl:border-t-0 border-slate-100">
+              <div className="text-[11px] text-slate-500 hidden 2xl:flex items-center gap-1">
                 <Info className="w-3.5 h-3.5 text-sky-500 shrink-0" />
-                <span>點擊計劃查看月費明細及禮品</span>
+                <span>僅顯示 Active 計劃 • 點擊查看明細</span>
               </div>
+
+              {/* Export Result Page to Excel */}
+              <button
+                onClick={exportResultMatrixToExcel}
+                disabled={matrixRows.length === 0 || activeOperators.length === 0}
+                className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-bold px-3 py-1 rounded-md shadow-2xs transition"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>匯出 Excel</span>
+              </button>
 
               {/* Manual Layout Toggle */}
               <div className="inline-flex items-center bg-slate-100 p-0.5 rounded-md border border-slate-200">
@@ -855,12 +1628,12 @@ export default function App() {
             </div>
           ) : matrixRows.length === 0 ? (
             <div className="w-full bg-white rounded-lg border border-slate-200 p-10 text-center text-sm text-slate-500">
-              此 Target Segment 下暫無符合條件的服務計劃。
+              此條件下暫無 Active（有效）的服務計劃。
             </div>
           ) : effectiveDisplayMode === 'table' ? (
             /* ==========================================
                100% FULL-SCREEN HIGH-DENSITY MATRIX TABLE
-               (PURE PERCENTAGE WIDTHS: NARROW MONTHLY FEE 18% : WIDE ENTITLEMENT 82%)
+               (NARROW MONTHLY FEE 18% : WIDE ENTITLEMENT 82%)
             ========================================== */
             <div className="w-full bg-white rounded-lg shadow-xs border border-slate-300 overflow-hidden">
               <div className="w-full overflow-x-auto">
@@ -973,7 +1746,7 @@ export default function App() {
 
                             return (
                               <React.Fragment key={offer.id}>
-                                {/* Narrow Monthly Fee Cell */}
+                                {/* Narrow Monthly Fee Cell + View & Quick-Edit Icons */}
                                 <td
                                   onClick={() => setDetailOffer(offer)}
                                   className={`border-r border-slate-200 px-1.5 py-1.5 align-top cursor-pointer group break-words ${cellBg}`}
@@ -986,7 +1759,34 @@ export default function App() {
                                     >
                                       {feeText}
                                     </span>
-                                    <Eye className="w-3 h-3 text-slate-400 opacity-0 group-hover:opacity-100 transition shrink-0 mt-0.5" />
+
+                                    <div className="flex items-center gap-0.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        title="查看明細"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setDetailOffer(offer);
+                                        }}
+                                        className="p-0.5 rounded text-slate-400 hover:text-slate-700 opacity-60 group-hover:opacity-100 transition"
+                                      >
+                                        <Eye className="w-3 h-3" />
+                                      </button>
+
+                                      {canAccessAdmin && (
+                                        <button
+                                          type="button"
+                                          title="快速編輯此計劃"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            openEditOfferForm(offer, true);
+                                          }}
+                                          className="p-0.5 rounded text-sky-600 hover:bg-sky-100 opacity-75 group-hover:opacity-100 transition"
+                                        >
+                                          <Edit2 className="w-3 h-3" />
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
 
                                   {offer.fee_note_red && (
@@ -996,7 +1796,7 @@ export default function App() {
                                   )}
                                 </td>
 
-                                {/* Wide Entitlement Cell */}
+                                {/* Wide Entitlement Cell (No Sales Channel badge) */}
                                 <td
                                   onClick={() => setDetailOffer(offer)}
                                   className={`border-r border-slate-300 px-2.5 py-1.5 align-top cursor-pointer text-[11px] xl:text-xs leading-snug break-words ${cellBg}`}
@@ -1060,7 +1860,7 @@ export default function App() {
             </div>
           ) : (
             /* ==========================================
-               MOBILE PORTRAIT RESPONSIVE CARD STREAM (1080px PORTRAIT)
+               MOBILE PORTRAIT RESPONSIVE CARD STREAM (ACTIVE ONLY)
             ========================================== */
             <div className="w-full space-y-4">
               {matrixRows.map((row) => (
@@ -1070,7 +1870,7 @@ export default function App() {
                       價格區間：{row.label}
                     </span>
                     <span className="text-xs text-slate-300">
-                      {row.allOffersInBand.length} 個方案 (由平至貴)
+                      {row.allOffersInBand.length} 個有效方案 (由平至貴)
                     </span>
                   </div>
 
@@ -1099,15 +1899,30 @@ export default function App() {
                             <span className="font-black text-base text-slate-900">
                               {op?.name}
                             </span>
-                            <div className="text-right">
-                              <span
-                                className={`font-black text-lg ${
-                                  offer.is_highlighted ? 'text-red-600' : 'text-slate-900'
-                                }`}
-                              >
-                                {feeText}
-                              </span>
-                              <span className="text-xs text-slate-700 ml-1">/月</span>
+                            <div className="flex items-center gap-2">
+                              <div className="text-right">
+                                <span
+                                  className={`font-black text-lg ${
+                                    offer.is_highlighted ? 'text-red-600' : 'text-slate-900'
+                                  }`}
+                                >
+                                  {feeText}
+                                </span>
+                                <span className="text-xs text-slate-700 ml-0.5">/月</span>
+                              </div>
+                              {canAccessAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openEditOfferForm(offer, true);
+                                  }}
+                                  className="p-1.5 bg-white/80 hover:bg-white rounded-lg text-sky-700"
+                                  title="快速編輯此計劃"
+                                >
+                                  <Edit2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           </div>
 
@@ -1169,6 +1984,26 @@ export default function App() {
       )}
 
       {/* ==========================================
+          QUICK EDIT MODAL (WHEN EDITING DIRECTLY FROM RESULT PAGE)
+      ========================================== */}
+      {editingOffer && isQuickModalEdit && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
+          onClick={() => {
+            setEditingOffer(null);
+            setIsQuickModalEdit(false);
+          }}
+        >
+          <div
+            className="max-w-5xl w-full my-auto max-h-[92vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {renderOfferEditorForm()}
+          </div>
+        </div>
+      )}
+
+      {/* ==========================================
           POP-UP MODAL: OFFER DETAILS & CALCULATIONS
       ========================================== */}
       {detailOffer && (
@@ -1195,10 +2030,15 @@ export default function App() {
                     style={{ backgroundColor: op?.color || '#e2e8f0' }}
                   >
                     <div>
-                      <div className="text-xs font-bold uppercase tracking-wider text-slate-800/80">
-                        {op?.name} • {seg?.name}
+                      <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-800/80">
+                        <span>
+                          {op?.name} • {seg?.name}
+                        </span>
+                        <span className="bg-white/80 text-slate-900 px-2 py-0.5 rounded">
+                          渠道: {detailOffer.sales_channel || '網上商店'}
+                        </span>
                       </div>
-                      <h3 className="text-lg font-black text-slate-900 mt-0.5">
+                      <h3 className="text-lg font-black text-slate-900 mt-1">
                         平均月費(包括行政費)：{feeDisplay}
                       </h3>
                     </div>
@@ -1224,8 +2064,13 @@ export default function App() {
                           備註：{detailOffer.fee_note_red}
                         </p>
                       )}
-                      <div className="mt-2 text-xs text-slate-700">
-                        可選合約期：<strong>{formatContracts(detailOffer)}</strong>
+                      <div className="mt-2 text-xs text-slate-700 flex flex-wrap gap-3">
+                        <span>
+                          可選合約期：<strong>{formatContracts(detailOffer)}</strong>
+                        </span>
+                        <span>
+                          銷售渠道：<strong>{detailOffer.sales_channel || '網上商店'}</strong>
+                        </span>
                       </div>
                     </div>
 
@@ -1307,9 +2152,29 @@ export default function App() {
                         限時促銷備註：{detailOffer.promo_red}
                       </div>
                     )}
+
+                    <div className="text-[11px] text-slate-400 border-t border-slate-100 pt-2 flex flex-wrap gap-3">
+                      <span>建立: {formatDateTime(detailOffer.created_at)}</span>
+                      <span>修改: {formatDateTime(detailOffer.updated_at)}</span>
+                    </div>
                   </div>
 
-                  <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end">
+                  <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+                    {canAccessAdmin ? (
+                      <button
+                        onClick={() => {
+                          const target = detailOffer;
+                          setDetailOffer(null);
+                          openEditOfferForm(target, true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-sky-600 text-white text-xs font-bold rounded-lg hover:bg-sky-700"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                        <span>編輯此計劃</span>
+                      </button>
+                    ) : (
+                      <div />
+                    )}
                     <button
                       onClick={() => setDetailOffer(null)}
                       className="px-4 py-2 bg-slate-900 text-white text-xs font-bold rounded-lg hover:bg-slate-800"
@@ -1328,7 +2193,7 @@ export default function App() {
           VIEW 3: BACK-END ADMIN MANAGEMENT PANEL
       ========================================== */}
       {activeView === 'admin' && canAccessAdmin && (
-        <main className="flex-1 max-w-7xl w-full mx-auto p-3 sm:p-5 space-y-4">
+        <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-5 space-y-4">
           <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-2 flex flex-wrap gap-1.5 sm:gap-2">
             <button
               onClick={() => setAdminTab('offers')}
@@ -1353,7 +2218,7 @@ export default function App() {
                   }`}
                 >
                   <Radio className="w-4 h-4" />
-                  <span>電訊商與渠道</span>
+                  <span>電訊商設定</span>
                 </button>
 
                 <button
@@ -1398,382 +2263,104 @@ export default function App() {
           {/* TAB A: OFFERS MANAGEMENT */}
           {adminTab === 'offers' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                  服務計劃管理 ({offers.length})
-                </h2>
-                <button
-                  onClick={openNewOfferForm}
-                  className="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white text-xs sm:text-sm font-bold px-3.5 sm:px-4 py-2 rounded-lg shadow-sm"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>新增服務計劃 Offer</span>
-                </button>
-              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <h2 className="text-base sm:text-lg font-bold text-slate-900">
+                    服務計劃管理 ({offers.length})
+                  </h2>
 
-              {editingOffer && (
-                <div className="bg-white rounded-xl shadow-md border-2 border-sky-500 p-4 sm:p-6 space-y-4">
-                  <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-                    <h3 className="font-bold text-base text-slate-900">
-                      {editingOffer.id ? '編輯服務計劃' : '新增服務計劃'}
-                    </h3>
-                    <button
-                      onClick={() => setEditingOffer(null)}
-                      className="text-slate-400 hover:text-slate-700"
-                    >
-                      <X className="w-5 h-5" />
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-sm">
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">電訊商 *</label>
-                      <select
-                        value={editingOffer.operator_id}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, operator_id: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
+                  {/* Status Filter Pills */}
+                  <div className="inline-flex bg-white p-1 rounded-lg border border-slate-200 text-xs">
+                    {['ALL', 'Active', 'Expired'].map((st) => (
+                      <button
+                        key={st}
+                        onClick={() => setAdminStatusFilter(st)}
+                        className={`px-2.5 py-1 rounded-md font-bold transition ${
+                          adminStatusFilter === st
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:bg-slate-100'
+                        }`}
                       >
-                        <option value="">-- 請選擇電訊商 (Null) --</option>
-                        {operators.map((op) => (
-                          <option key={op.id} value={op.id}>
-                            {op.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        統一 Target Segment *
-                      </label>
-                      <select
-                        value={editingOffer.segment_id}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, segment_id: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
-                      >
-                        {segments.map((seg) => (
-                          <option key={seg.id} value={seg.id}>
-                            {seg.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        該台原始客群名稱 (僅供後台備註)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="例：MNP 尊尚 / 雙11快閃"
-                        value={editingOffer.operator_segment_name || ''}
-                        onChange={(e) =>
-                          setEditingOffer({
-                            ...editingOffer,
-                            operator_segment_name: e.target.value
-                          })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        最低平均月費(包括行政費) ($) *
-                      </label>
-                      <input
-                        type="number"
-                        placeholder="請輸入金額"
-                        value={editingOffer.min_fee}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, min_fee: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        最高平均月費(包括行政費) ($)
-                      </label>
-                      <input
-                        type="number"
-                        placeholder="若單一月費可留空"
-                        value={editingOffer.max_fee}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, max_fee: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        合約期(月) (可多選)
-                      </label>
-                      <div className="flex flex-wrap gap-1.5">
-                        {CONTRACT_PRESETS.map((opt) => {
-                          const checked = (editingOffer.contract_options || []).includes(opt);
-                          return (
-                            <button
-                              key={opt}
-                              type="button"
-                              onClick={() => toggleContractOption(opt)}
-                              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${
-                                checked
-                                  ? 'bg-slate-900 text-white border-slate-900'
-                                  : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
-                              }`}
-                            >
-                              {opt}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      {(editingOffer.contract_options || []).includes('Other') && (
-                        <input
-                          type="text"
-                          placeholder="請輸入其他合約期 (例：48個月 / 無合約)"
-                          value={editingOffer.other_contract_text || ''}
-                          onChange={(e) =>
-                            setEditingOffer({
-                              ...editingOffer,
-                              other_contract_text: e.target.value
-                            })
-                          }
-                          className="mt-2 w-full border border-slate-300 rounded-lg px-3 py-1.5 text-xs"
-                        />
-                      )}
-                    </div>
-
-                    <div className="md:col-span-3">
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        月費紅字簡短備註 (直接顯示於一覽表月費下方)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="例：(36mth -$20) 或 (Double 11 Offer) till 13/11/2026"
-                        value={editingOffer.fee_note_red || ''}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, fee_note_red: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div className="md:col-span-3">
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        平均月費詳細計算明細 (點擊 Pop-up 視窗顯示)
-                      </label>
-                      <textarea
-                        rows={2}
-                        placeholder="例：原價 $158，扣除每月 $30 回贈及免除 $18 行政費，平均月費 $110"
-                        value={editingOffer.fee_details || ''}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, fee_details: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">網絡制式</label>
-                      <select
-                        value={editingOffer.network_type}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, network_type: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
-                      >
-                        <option value="5G">5G</option>
-                        <option value="4.5G 42Mbps">4.5G 42Mbps</option>
-                        <option value="4G">4G</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        本地數據用量
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="例：50GB 或 110GB"
-                        value={editingOffer.local_data || ''}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, local_data: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        其後任用速度 (FUP)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="例：FUP 1Mbps (留空代表無任用)"
-                        value={editingOffer.fup_speed || ''}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, fup_speed: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        大灣區 / 中澳漫遊數據
-                      </label>
-                      <input
-                        type="text"
-                        value={editingOffer.cba_data || ''}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, cba_data: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        亞太 / 國際漫遊數據
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="例：15Day APAC 或 2GB Global"
-                        value={editingOffer.apac_data || ''}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, apac_data: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div className="flex flex-col justify-center gap-2 pt-2">
-                      <label className="inline-flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={editingOffer.is_pool}
-                          onChange={(e) =>
-                            setEditingOffer({ ...editingOffer, is_pool: e.target.checked })
-                          }
-                          className="rounded text-indigo-600"
-                        />
-                        <span className="font-semibold text-indigo-800">
-                          Pool Data (本地與漫遊共享流量)
-                        </span>
-                      </label>
-
-                      <label className="inline-flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={editingOffer.is_highlighted}
-                          onChange={(e) =>
-                            setEditingOffer({ ...editingOffer, is_highlighted: e.target.checked })
-                          }
-                          className="rounded text-amber-500"
-                        />
-                        <span className="font-semibold text-amber-800">
-                          黃底重點突顯 (限時快閃 Offer)
-                        </span>
-                      </label>
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        Included VAS (每行一項)
-                      </label>
-                      <textarea
-                        rows={3}
-                        placeholder="來電顯示&#10;留言信箱"
-                        value={
-                          Array.isArray(editingOffer.vas)
-                            ? editingOffer.vas.join('\n')
-                            : editingOffer.vas || ''
-                        }
-                        onChange={(e) => setEditingOffer({ ...editingOffer, vas: e.target.value })}
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        Extra Premium 禮品/多選優惠 (每行一項)
-                      </label>
-                      <textarea
-                        rows={3}
-                        placeholder="1,000 HS Coupon&#10;$500 Handset Voucher"
-                        value={
-                          Array.isArray(editingOffer.premium_options)
-                            ? editingOffer.premium_options.join('\n')
-                            : editingOffer.premium_options || ''
-                        }
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, premium_options: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        促銷紅字重點 (顯示於 Entitlement 底部)
-                      </label>
-                      <textarea
-                        rows={3}
-                        value={editingOffer.promo_red || ''}
-                        onChange={(e) =>
-                          setEditingOffer({ ...editingOffer, promo_red: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
-                    <button
-                      onClick={() => setEditingOffer(null)}
-                      className="px-4 py-2 border border-slate-300 rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50"
-                    >
-                      取消
-                    </button>
-                    <button
-                      onClick={() => saveOffer(editingOffer)}
-                      className="px-5 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-sm font-bold"
-                    >
-                      儲存至雲端
-                    </button>
+                        {st === 'ALL'
+                          ? `全部 (${offers.length})`
+                          : st === 'Active'
+                          ? `Active (${
+                              offers.filter((o) => (o.status || 'Active') === 'Active').length
+                            })`
+                          : `Expired (${
+                              offers.filter((o) => o.status === 'Expired').length
+                            })`}
+                      </button>
+                    ))}
                   </div>
                 </div>
-              )}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={exportBackendOffersToExcel}
+                    className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold px-3.5 py-2 rounded-lg shadow-sm"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>匯出 Excel</span>
+                  </button>
+
+                  <button
+                    onClick={openNewOfferForm}
+                    className="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white text-xs sm:text-sm font-bold px-3.5 sm:px-4 py-2 rounded-lg shadow-sm"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>新增服務計劃 Offer</span>
+                  </button>
+                </div>
+              </div>
+
+              {editingOffer && !isQuickModalEdit && renderOfferEditorForm()}
 
               <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-x-auto">
-                <table className="w-full text-left border-collapse text-sm">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-600">
+                <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase text-slate-600">
                     <tr>
+                      <th className="p-3">Status</th>
                       <th className="p-3">電訊商</th>
-                      <th className="p-3">統一 Segment</th>
-                      <th className="p-3">平均月費(包行政費)</th>
-                      <th className="p-3">合約期</th>
+                      <th className="p-3">Segment</th>
+                      <th className="p-3">銷售渠道</th>
+                      <th className="p-3">平均月費</th>
                       <th className="p-3">數據內容</th>
+                      <th className="p-3">日期記錄 (Create / Modify / Expired)</th>
                       <th className="p-3 text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
                     {offers
-                      .slice()
+                      .filter((o) =>
+                        adminStatusFilter === 'ALL'
+                          ? true
+                          : (o.status || 'Active') === adminStatusFilter
+                      )
                       .sort((a, b) => Number(a.min_fee) - Number(b.min_fee))
                       .map((off) => {
                         const op = operators.find((o) => o.id === off.operator_id);
                         const seg = segments.find((s) => s.id === off.segment_id);
+                        const isExpired = (off.status || 'Active') === 'Expired';
+
                         return (
-                          <tr key={off.id} className="hover:bg-slate-50">
-                            <td className="p-3 font-bold">
+                          <tr
+                            key={off.id}
+                            className={isExpired ? 'bg-slate-50/80 opacity-80' : 'hover:bg-slate-50'}
+                          >
+                            <td className="p-3 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                                  isExpired
+                                    ? 'bg-rose-100 text-rose-800 border border-rose-200'
+                                    : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                }`}
+                              >
+                                {isExpired ? 'Expired' : 'Active'}
+                              </span>
+                            </td>
+
+                            <td className="p-3 font-bold whitespace-nowrap">
                               <span
                                 className="px-2.5 py-1 rounded text-xs"
                                 style={{ backgroundColor: op?.color || '#e2e8f0' }}
@@ -1781,30 +2368,74 @@ export default function App() {
                                 {op?.name || off.operator_id}
                               </span>
                             </td>
-                            <td className="p-3 text-slate-700">{seg?.name}</td>
-                            <td className="p-3 font-bold text-slate-900">
+
+                            <td className="p-3 text-slate-700 whitespace-nowrap">{seg?.name}</td>
+
+                            <td className="p-3 whitespace-nowrap">
+                              <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-800 border border-slate-300 px-2 py-0.5 rounded text-xs font-semibold">
+                                <Store className="w-3 h-3 text-slate-500" />
+                                {off.sales_channel || '網上商店'}
+                              </span>
+                            </td>
+
+                            <td className="p-3 font-bold text-slate-900 whitespace-nowrap">
                               ${off.min_fee}
                               {Number(off.max_fee) > Number(off.min_fee)
                                 ? ` - $${off.max_fee}`
                                 : ''}
                             </td>
+
                             <td className="p-3 text-xs text-slate-600">
-                              {formatContracts(off)}
+                              <div className="font-semibold text-slate-800">
+                                {off.local_data} ({off.network_type}){' '}
+                                {off.cba_data ? `| ${off.cba_data}` : ''}
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                合約: {formatContracts(off)}
+                              </div>
                             </td>
-                            <td className="p-3 text-xs text-slate-600">
-                              {off.local_data} ({off.network_type}){' '}
-                              {off.cba_data ? `| ${off.cba_data}` : ''}
+
+                            <td className="p-3 text-[11px] text-slate-600 whitespace-nowrap space-y-0.5">
+                              <div className="flex items-center gap-1">
+                                <Clock className="w-3 h-3 text-slate-400" />
+                                <span>建立: {formatDateTime(off.created_at)}</span>
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <Clock className="w-3 h-3 text-sky-500" />
+                                <span>修改: {formatDateTime(off.updated_at)}</span>
+                              </div>
+                              {off.expired_at && (
+                                <div className="flex items-center gap-1 text-rose-600 font-semibold">
+                                  <Ban className="w-3 h-3" />
+                                  <span>過期: {formatDateTime(off.expired_at)}</span>
+                                </div>
+                              )}
                             </td>
-                            <td className="p-3 text-right space-x-2">
+
+                            <td className="p-3 text-right whitespace-nowrap space-x-1.5">
+                              {!isExpired && (
+                                <button
+                                  onClick={() => markOfferAsExpired(off)}
+                                  title="設為 Expired 並記錄過期時間"
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold text-amber-800 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded transition"
+                                >
+                                  <Ban className="w-3.5 h-3.5" />
+                                  <span>設為 Expired</span>
+                                </button>
+                              )}
+
                               <button
-                                onClick={() => openEditOfferForm(off)}
-                                className="p-1.5 text-sky-600 hover:bg-sky-50 rounded"
+                                onClick={() => openEditOfferForm(off, false)}
+                                title="編輯計劃 / 修改狀態"
+                                className="p-1.5 text-sky-600 hover:bg-sky-50 rounded inline-flex items-center"
                               >
                                 <Edit2 className="w-4 h-4" />
                               </button>
+
                               <button
                                 onClick={() => deleteOffer(off.id)}
-                                className="p-1.5 text-rose-600 hover:bg-rose-50 rounded"
+                                title="刪除計劃"
+                                className="p-1.5 text-rose-600 hover:bg-rose-50 rounded inline-flex items-center"
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>
@@ -1818,17 +2449,21 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB B: OPERATORS & CHANNELS */}
+          {/* TAB B: OPERATORS */}
           {adminTab === 'operators' && isAdmin && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
-                <h2 className="text-lg font-bold text-slate-900">流動電訊商與銷售渠道設定</h2>
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900">流動電訊商設定</h2>
+                  <p className="text-xs text-slate-500">
+                    銷售渠道（門市 / 直銷 / 網上商店）已獨立綁定至個別服務計劃 (Offer) 設定
+                  </p>
+                </div>
                 <button
                   onClick={() =>
                     setEditingOperator({
                       name: '',
                       color: '#bae6fd',
-                      channels: ['門市', '網上商店'],
                       notes: ''
                     })
                   }
@@ -1869,22 +2504,6 @@ export default function App() {
                       />
                     </div>
                     <div>
-                      <label className="block font-semibold mb-1">銷售渠道 (以逗號分隔)</label>
-                      <input
-                        type="text"
-                        value={
-                          Array.isArray(editingOperator.channels)
-                            ? editingOperator.channels.join(', ')
-                            : editingOperator.channels
-                        }
-                        onChange={(e) =>
-                          setEditingOperator({ ...editingOperator, channels: e.target.value })
-                        }
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
-                        placeholder="門市, 街站, 企業直銷"
-                      />
-                    </div>
-                    <div className="md:col-span-3">
                       <label className="block font-semibold mb-1">備註 / 市場定位</label>
                       <input
                         type="text"
@@ -1927,17 +2546,7 @@ export default function App() {
                         />
                         <h3 className="font-bold text-base text-slate-900">{op.name}</h3>
                       </div>
-                      <p className="text-xs text-slate-500 mt-1">{op.notes}</p>
-                      <div className="flex flex-wrap gap-1.5 mt-3">
-                        {(op.channels || []).map((ch, idx) => (
-                          <span
-                            key={idx}
-                            className="text-xs bg-slate-100 text-slate-700 px-2 py-0.5 rounded border border-slate-200"
-                          >
-                            {ch}
-                          </span>
-                        ))}
-                      </div>
+                      <p className="text-xs text-slate-500 mt-1">{op.notes || '暫無備註'}</p>
                     </div>
                     <div className="flex gap-1">
                       <button
