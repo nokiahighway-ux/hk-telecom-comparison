@@ -27,7 +27,9 @@ import {
   Clock,
   Ban,
   Download,
-  Store
+  Store,
+  ArrowUp,
+  ArrowDown
 } from 'lucide-react';
 
 // ==========================================
@@ -131,10 +133,10 @@ export default function App() {
   const [dbErrorMsg, setDbErrorMsg] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
-  // Front-end Filter State
+  // Front-end Filter State (Req 2: Default channel filtering to 網上商店)
   const [selectedSegmentId, setSelectedSegmentId] = useState('');
   const [selectedOperatorIds, setSelectedOperatorIds] = useState([]);
-  const [selectedChannelFilter, setSelectedChannelFilter] = useState('ALL');
+  const [selectedChannelFilter, setSelectedChannelFilter] = useState('網上商店');
 
   // Backend Offers Status Filter ('ALL' | 'Active' | 'Expired')
   const [adminStatusFilter, setAdminStatusFilter] = useState('ALL');
@@ -175,7 +177,7 @@ export default function App() {
     viewMode === 'auto' ? (isMobileScreen ? 'cards' : 'table') : viewMode;
 
   // ==========================================
-  // LOAD DATA FROM SUPABASE
+  // LOAD DATA FROM SUPABASE (RESPECTING SORT ORDER)
   // ==========================================
   const fetchAllData = async () => {
     setIsLoading(true);
@@ -195,9 +197,25 @@ export default function App() {
       if (segRes.error) throw segRes.error;
       if (offRes.error) throw offRes.error;
 
+      // Sort Operators by sort_order ascending
+      const sortedOperators = [...(opRes.data || [])]
+        .map((op, idx) => ({
+          ...op,
+          sort_order: op.sort_order !== null && op.sort_order !== undefined ? Number(op.sort_order) : idx + 1
+        }))
+        .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name));
+
+      // Sort Segments by sort_order ascending
+      const sortedSegments = [...(segRes.data || [])]
+        .map((seg, idx) => ({
+          ...seg,
+          sort_order: seg.sort_order !== null && seg.sort_order !== undefined ? Number(seg.sort_order) : idx + 1
+        }))
+        .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name));
+
       setUsers(uRes.data || []);
-      setOperators(opRes.data || []);
-      setSegments(segRes.data || []);
+      setOperators(sortedOperators);
+      setSegments(sortedSegments);
       setOffers(
         (offRes.data || []).map((o) => ({
           ...o,
@@ -214,11 +232,11 @@ export default function App() {
         );
       }
 
-      if (segRes.data && segRes.data.length > 0 && !selectedSegmentId) {
-        setSelectedSegmentId(segRes.data[0].id);
+      if (sortedSegments.length > 0 && !selectedSegmentId) {
+        setSelectedSegmentId(sortedSegments[0].id);
       }
-      if (opRes.data && opRes.data.length > 0 && selectedOperatorIds.length === 0) {
-        setSelectedOperatorIds(opRes.data.map((o) => o.id));
+      if (sortedOperators.length > 0 && selectedOperatorIds.length === 0) {
+        setSelectedOperatorIds(sortedOperators.map((o) => o.id));
       }
 
       setDbStatus('connected');
@@ -292,6 +310,7 @@ export default function App() {
   // FRONT-END MATRIX COMPUTATION (ACTIVE OFFERS ONLY)
   // ==========================================
   const activeOperators = useMemo(() => {
+    // Operators array is already sorted by sort_order
     return operators.filter((op) => selectedOperatorIds.includes(op.id));
   }, [operators, selectedOperatorIds]);
 
@@ -364,7 +383,7 @@ export default function App() {
   // EXCEL EXPORT HANDLERS
   // ==========================================
 
-  // Export Result Page Matrix to Excel (without Sales Channel inside Entitlement)
+  // Export Result Page Matrix to Excel (Extra Premium styled same as promo_red)
   const exportResultMatrixToExcel = () => {
     const segObj = segments.find((s) => s.id === selectedSegmentId);
     const segName = segObj ? segObj.name : 'All_Segments';
@@ -448,7 +467,9 @@ export default function App() {
             offer.apac_data ? escapeHtml(offer.apac_data) : '',
             offer.vas && offer.vas.length > 0 ? escapeHtml(offer.vas.join(' / ')) : '',
             ...(offer.premium_options || []).map((p, i) =>
-              offer.premium_options.length > 1 ? `${i + 1}. ${escapeHtml(p)}` : escapeHtml(p)
+              `<span style="color:#dc2626;font-weight:bold;">${
+                offer.premium_options.length > 1 ? `${i + 1}. ${escapeHtml(p)}` : escapeHtml(p)
+              }</span>`
             ),
             offer.promo_red
               ? `<span style="color:#dc2626;font-weight:bold;">${escapeHtml(
@@ -591,9 +612,13 @@ export default function App() {
     }
   };
 
-  // --- 2A. OPERATORS ---
+  // --- 2A. OPERATORS (WITH MANUAL SORT ORDER - REQ 1) ---
   const [editingOperator, setEditingOperator] = useState(null);
   const saveOperator = async (opData) => {
+    if (!opData.name.trim()) {
+      alert('請輸入電訊商名稱');
+      return;
+    }
     setIsLoading(true);
     try {
       const isNew = !opData.id;
@@ -602,7 +627,8 @@ export default function App() {
         id: newId,
         name: opData.name.trim(),
         color: opData.color || '#93c5fd',
-        notes: opData.notes || ''
+        notes: opData.notes || '',
+        sort_order: Number(opData.sort_order) || operators.length + 1
       };
       const { error } = await supabase.from('operators').upsert(payload);
       if (error) throw error;
@@ -613,6 +639,32 @@ export default function App() {
       setEditingOperator(null);
     } catch (err) {
       alert('儲存電訊商失敗：' + err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const moveOperatorOrder = async (index, direction) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= operators.length) return;
+    setIsLoading(true);
+    try {
+      const reordered = [...operators];
+      const [moved] = reordered.splice(index, 1);
+      reordered.splice(targetIndex, 0, moved);
+
+      const updates = reordered.map((item, idx) => ({
+        id: item.id,
+        name: item.name,
+        color: item.color,
+        notes: item.notes || '',
+        sort_order: idx + 1
+      }));
+      const { error } = await supabase.from('operators').upsert(updates);
+      if (error) throw error;
+      await fetchAllData();
+    } catch (err) {
+      alert('調整排序失敗：' + err.message);
     } finally {
       setIsLoading(false);
     }
@@ -633,14 +685,19 @@ export default function App() {
     }
   };
 
-  // --- 2B. SEGMENTS ---
+  // --- 2B. SEGMENTS (WITH MANUAL SORT ORDER - REQ 1) ---
   const [editingSegment, setEditingSegment] = useState(null);
   const saveSegment = async (segData) => {
+    if (!segData.name.trim()) {
+      alert('請輸入統一客群名稱');
+      return;
+    }
     setIsLoading(true);
     try {
       const payload = {
         id: segData.id || `seg_${Date.now()}`,
-        name: segData.name.trim()
+        name: segData.name.trim(),
+        sort_order: Number(segData.sort_order) || segments.length + 1
       };
       const { error } = await supabase.from('segments').upsert(payload);
       if (error) throw error;
@@ -648,6 +705,30 @@ export default function App() {
       setEditingSegment(null);
     } catch (err) {
       alert('儲存 Target Segment 失敗：' + err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const moveSegmentOrder = async (index, direction) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= segments.length) return;
+    setIsLoading(true);
+    try {
+      const reordered = [...segments];
+      const [moved] = reordered.splice(index, 1);
+      reordered.splice(targetIndex, 0, moved);
+
+      const updates = reordered.map((item, idx) => ({
+        id: item.id,
+        name: item.name,
+        sort_order: idx + 1
+      }));
+      const { error } = await supabase.from('segments').upsert(updates);
+      if (error) throw error;
+      await fetchAllData();
+    } catch (err) {
+      alert('調整排序失敗：' + err.message);
     } finally {
       setIsLoading(false);
     }
@@ -688,6 +769,31 @@ export default function App() {
       setEditingRange(null);
     } catch (err) {
       alert('儲存價格區間失敗：' + err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const moveRangeOrder = async (index, direction) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= priceRanges.length) return;
+    setIsLoading(true);
+    try {
+      const reordered = [...priceRanges];
+      const [moved] = reordered.splice(index, 1);
+      reordered.splice(targetIndex, 0, moved);
+
+      const updates = reordered.map((item, idx) => ({
+        id: item.id,
+        label: item.label,
+        max_value: Number(item.max_value),
+        sort_order: idx + 1
+      }));
+      const { error } = await supabase.from('price_ranges').upsert(updates);
+      if (error) throw error;
+      await fetchAllData();
+    } catch (err) {
+      alert('調整排序失敗：' + err.message);
     } finally {
       setIsLoading(false);
     }
@@ -1273,7 +1379,7 @@ export default function App() {
 
           <div>
             <label className="block font-semibold text-slate-700 mb-1">
-              Extra Premium 禮品/多選優惠 (每行一項)
+              Extra Premium 禮品/多選優惠 (每行一項，紅字顯示)
             </label>
             <textarea
               rows={3}
@@ -1513,7 +1619,7 @@ export default function App() {
           {/* SLIM SINGLE-LINE COMPACT FILTER BAR */}
           <div className="w-full bg-white rounded-lg shadow-xs border border-slate-200 px-3 py-2 flex flex-col xl:flex-row xl:items-center justify-between gap-2">
             <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 sm:gap-3.5">
-              {/* Target Segment Selector */}
+              {/* Target Segment Selector (Sorted by sort_order) */}
               <div className="flex items-center gap-1.5 w-full sm:w-auto">
                 <label className="text-xs font-bold uppercase text-slate-500 whitespace-nowrap">
                   Segment:
@@ -1531,7 +1637,7 @@ export default function App() {
                 </select>
               </div>
 
-              {/* Sales Channel Filter */}
+              {/* Sales Channel Filter (Default = 網上商店 per Req 2) */}
               <div className="flex items-center gap-1.5">
                 <label className="text-xs font-bold uppercase text-slate-500 whitespace-nowrap">
                   渠道:
@@ -1550,7 +1656,7 @@ export default function App() {
                 </select>
               </div>
 
-              {/* Multi-Select Operators */}
+              {/* Multi-Select Operators (Sorted by sort_order) */}
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs font-bold uppercase text-slate-500 mr-0.5">電訊商:</span>
                 {operators.map((op) => {
@@ -1633,7 +1739,7 @@ export default function App() {
           ) : effectiveDisplayMode === 'table' ? (
             /* ==========================================
                100% FULL-SCREEN HIGH-DENSITY MATRIX TABLE
-               (NARROW MONTHLY FEE 18% : WIDE ENTITLEMENT 82%)
+               (REQ 5: MONTHLY FEE WIDTH 2X WIDER -> 36% : 64%)
             ========================================== */
             <div className="w-full bg-white rounded-lg shadow-xs border border-slate-300 overflow-hidden">
               <div className="w-full overflow-x-auto">
@@ -1642,8 +1748,8 @@ export default function App() {
                     <col style={{ width: '4.5%' }} />
                     {activeOperators.map((op) => {
                       const opTotalPct = 95.5 / activeOperators.length;
-                      const feePct = (opTotalPct * 0.18).toFixed(2);
-                      const entPct = (opTotalPct * 0.82).toFixed(2);
+                      const feePct = (opTotalPct * 0.36).toFixed(2);
+                      const entPct = (opTotalPct * 0.64).toFixed(2);
                       return (
                         <React.Fragment key={`col-${op.id}`}>
                           <col style={{ width: `${feePct}%` }} />
@@ -1681,8 +1787,8 @@ export default function App() {
                     <tr>
                       {activeOperators.map((op) => {
                         const opTotalPct = 95.5 / activeOperators.length;
-                        const feePct = (opTotalPct * 0.18).toFixed(2);
-                        const entPct = (opTotalPct * 0.82).toFixed(2);
+                        const feePct = (opTotalPct * 0.36).toFixed(2);
+                        const entPct = (opTotalPct * 0.64).toFixed(2);
                         return (
                           <React.Fragment key={`${op.id}-sub`}>
                             <th
@@ -1731,7 +1837,7 @@ export default function App() {
                             if (!offer) {
                               return (
                                 <React.Fragment key={`${op.id}-empty-${stackIdx}`}>
-                                  <td className="border-r border-slate-200 px-1.5 py-1.5 bg-white"></td>
+                                  <td className="border-r border-slate-200 px-2 py-1.5 bg-white"></td>
                                   <td className="border-r border-slate-300 px-2 py-1.5 bg-white"></td>
                                 </React.Fragment>
                               );
@@ -1746,47 +1852,17 @@ export default function App() {
 
                             return (
                               <React.Fragment key={offer.id}>
-                                {/* Narrow Monthly Fee Cell + View & Quick-Edit Icons */}
+                                {/* Monthly Fee Cell (Req 4: Detail icon & Edit icon placed UNDER Monthly Fee) */}
                                 <td
                                   onClick={() => setDetailOffer(offer)}
-                                  className={`border-r border-slate-200 px-1.5 py-1.5 align-top cursor-pointer group break-words ${cellBg}`}
+                                  className={`border-r border-slate-200 px-2 py-1.5 align-top cursor-pointer group break-words ${cellBg}`}
                                 >
-                                  <div className="flex items-start justify-between gap-0.5">
-                                    <span
-                                      className={`font-extrabold text-xs xl:text-sm leading-tight ${
-                                        offer.is_highlighted ? 'text-red-600' : 'text-slate-900'
-                                      }`}
-                                    >
-                                      {feeText}
-                                    </span>
-
-                                    <div className="flex items-center gap-0.5 shrink-0">
-                                      <button
-                                        type="button"
-                                        title="查看明細"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setDetailOffer(offer);
-                                        }}
-                                        className="p-0.5 rounded text-slate-400 hover:text-slate-700 opacity-60 group-hover:opacity-100 transition"
-                                      >
-                                        <Eye className="w-3 h-3" />
-                                      </button>
-
-                                      {canAccessAdmin && (
-                                        <button
-                                          type="button"
-                                          title="快速編輯此計劃"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            openEditOfferForm(offer, true);
-                                          }}
-                                          className="p-0.5 rounded text-sky-600 hover:bg-sky-100 opacity-75 group-hover:opacity-100 transition"
-                                        >
-                                          <Edit2 className="w-3 h-3" />
-                                        </button>
-                                      )}
-                                    </div>
+                                  <div
+                                    className={`font-extrabold text-xs xl:text-sm leading-tight ${
+                                      offer.is_highlighted ? 'text-red-600' : 'text-slate-900'
+                                    }`}
+                                  >
+                                    {feeText}
                                   </div>
 
                                   {offer.fee_note_red && (
@@ -1794,9 +1870,38 @@ export default function App() {
                                       {offer.fee_note_red}
                                     </div>
                                   )}
+
+                                  {/* Icons row underneath Monthly Fee */}
+                                  <div className="flex items-center gap-1.5 mt-1.5 pt-1 border-t border-slate-200/70">
+                                    <button
+                                      type="button"
+                                      title="查看明細"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setDetailOffer(offer);
+                                      }}
+                                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-slate-900 transition"
+                                    >
+                                      <Eye className="w-3 h-3" />
+                                    </button>
+
+                                    {canAccessAdmin && (
+                                      <button
+                                        type="button"
+                                        title="快速編輯此計劃"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openEditOfferForm(offer, true);
+                                        }}
+                                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-sky-50 hover:bg-sky-100 text-sky-600 hover:text-sky-800 transition"
+                                      >
+                                        <Edit2 className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
                                 </td>
 
-                                {/* Wide Entitlement Cell (No Sales Channel badge) */}
+                                {/* Wide Entitlement Cell (Req 3: Extra Premium same font format as 促銷紅字重點) */}
                                 <td
                                   onClick={() => setDetailOffer(offer)}
                                   className={`border-r border-slate-300 px-2.5 py-1.5 align-top cursor-pointer text-[11px] xl:text-xs leading-snug break-words ${cellBg}`}
@@ -1826,18 +1931,17 @@ export default function App() {
                                     </div>
                                   )}
 
+                                  {/* Req 3: Extra Premium font format identical to 促銷紅字重點 */}
                                   {offer.premium_options && offer.premium_options.length > 0 && (
-                                    <div className="text-slate-900 font-medium">
+                                    <div className="text-[10px] xl:text-[11px] font-bold text-red-600 mt-0.5 leading-tight">
                                       {offer.premium_options.length === 1 ? (
-                                        <span>{offer.premium_options[0]}</span>
+                                        <div>{offer.premium_options[0]}</div>
                                       ) : (
-                                        <div>
-                                          {offer.premium_options.map((opt, idx) => (
-                                            <div key={idx}>
-                                              {idx + 1}. {opt}
-                                            </div>
-                                          ))}
-                                        </div>
+                                        offer.premium_options.map((opt, idx) => (
+                                          <div key={idx}>
+                                            {idx + 1}. {opt}
+                                          </div>
+                                        ))
                                       )}
                                     </div>
                                   )}
@@ -1958,16 +2062,19 @@ export default function App() {
                               </div>
                             )}
 
+                            {/* Req 3: Extra Premium same font format as 促銷紅字重點 */}
                             {offer.premium_options && offer.premium_options.length > 0 && (
-                              <div className="text-slate-900 font-medium text-xs bg-slate-50/80 p-2 rounded-lg border border-slate-200/80">
+                              <div className="text-xs font-bold text-red-600 pt-0.5 leading-tight">
                                 {offer.premium_options.map((opt, idx) => (
-                                  <div key={idx}>• {opt}</div>
+                                  <div key={idx}>
+                                    {offer.premium_options.length > 1 ? `${idx + 1}. ${opt}` : opt}
+                                  </div>
                                 ))}
                               </div>
                             )}
 
                             {offer.promo_red && (
-                              <div className="text-xs font-bold text-red-600 pt-0.5">
+                              <div className="text-xs font-bold text-red-600 pt-0.5 leading-tight">
                                 {offer.promo_red}
                               </div>
                             )}
@@ -2137,9 +2244,9 @@ export default function App() {
                           <Gift className="w-4 h-4 text-emerald-600" />
                           <span>額外禮遇 / 客戶可選優惠 (Extra Premium)</span>
                         </h4>
-                        <ul className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5 space-y-1 text-xs text-emerald-950">
+                        <ul className="bg-red-50/70 border border-red-200 rounded-xl p-3.5 space-y-1 text-xs text-red-700 font-bold">
                           {detailOffer.premium_options.map((opt, idx) => (
-                            <li key={idx} className="font-medium">
+                            <li key={idx}>
                               選項 {idx + 1}：{opt}
                             </li>
                           ))}
@@ -2449,14 +2556,14 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB B: OPERATORS */}
+          {/* TAB B: OPERATORS (WITH MANUAL SORTING - REQ 1) */}
           {adminTab === 'operators' && isAdmin && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
                   <h2 className="text-lg font-bold text-slate-900">流動電訊商設定</h2>
                   <p className="text-xs text-slate-500">
-                    銷售渠道（門市 / 直銷 / 網上商店）已獨立綁定至個別服務計劃 (Offer) 設定
+                    可設定排序順序（由小至大），控制前端篩選列及一覽表由左至右的顯示次序
                   </p>
                 </div>
                 <button
@@ -2464,7 +2571,8 @@ export default function App() {
                     setEditingOperator({
                       name: '',
                       color: '#bae6fd',
-                      notes: ''
+                      notes: '',
+                      sort_order: operators.length + 1
                     })
                   }
                   className="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white text-sm font-bold px-4 py-2 rounded-lg"
@@ -2479,7 +2587,7 @@ export default function App() {
                   <h3 className="font-bold text-slate-900">
                     {editingOperator.id ? '編輯電訊商' : '新增電訊商'}
                   </h3>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                     <div>
                       <label className="block font-semibold mb-1">電訊商名稱 *</label>
                       <input
@@ -2514,6 +2622,17 @@ export default function App() {
                         className="w-full border border-slate-300 rounded-lg px-3 py-2"
                       />
                     </div>
+                    <div>
+                      <label className="block font-semibold mb-1">排序順序 (由小至大)</label>
+                      <input
+                        type="number"
+                        value={editingOperator.sort_order ?? operators.length + 1}
+                        onChange={(e) =>
+                          setEditingOperator({ ...editingOperator, sort_order: e.target.value })
+                        }
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                      />
+                    </div>
                   </div>
                   <div className="flex justify-end gap-2">
                     <button
@@ -2532,54 +2651,91 @@ export default function App() {
                 </div>
               )}
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {operators.map((op) => (
-                  <div
-                    key={op.id}
-                    className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs flex items-start justify-between"
-                  >
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span
-                          className="w-4 h-4 rounded-full border border-slate-300"
-                          style={{ backgroundColor: op.color }}
-                        />
-                        <h3 className="font-bold text-base text-slate-900">{op.name}</h3>
-                      </div>
-                      <p className="text-xs text-slate-500 mt-1">{op.notes || '暫無備註'}</p>
-                    </div>
-                    <div className="flex gap-1">
-                      <button
-                        onClick={() => setEditingOperator(op)}
-                        className="p-1.5 text-sky-600 hover:bg-sky-50 rounded"
-                      >
-                        <Edit2 className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => deleteOperator(op.id)}
-                        className="p-1.5 text-rose-600 hover:bg-rose-50 rounded"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+              <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-600">
+                    <tr>
+                      <th className="p-3 w-28">排序</th>
+                      <th className="p-3">電訊商名稱</th>
+                      <th className="p-3">代表顏色</th>
+                      <th className="p-3">備註 / 市場定位</th>
+                      <th className="p-3 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {operators.map((op, index) => (
+                      <tr key={op.id} className="hover:bg-slate-50">
+                        <td className="p-3 font-mono text-slate-600">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="w-6 text-center font-bold">{op.sort_order}</span>
+                            <div className="flex flex-col">
+                              <button
+                                type="button"
+                                disabled={index === 0}
+                                onClick={() => moveOperatorOrder(index, -1)}
+                                title="上移"
+                                className="p-0.5 text-slate-500 hover:text-slate-900 disabled:opacity-25"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={index === operators.length - 1}
+                                onClick={() => moveOperatorOrder(index, 1)}
+                                title="下移"
+                                className="p-0.5 text-slate-500 hover:text-slate-900 disabled:opacity-25"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="p-3 font-bold text-slate-900">{op.name}</td>
+                        <td className="p-3">
+                          <span
+                            className="inline-block px-3 py-1 rounded text-xs font-bold text-slate-900 border border-slate-300"
+                            style={{ backgroundColor: op.color }}
+                          >
+                            {op.color}
+                          </span>
+                        </td>
+                        <td className="p-3 text-slate-600">{op.notes || '暫無備註'}</td>
+                        <td className="p-3 text-right space-x-2">
+                          <button
+                            onClick={() => setEditingOperator(op)}
+                            className="p-1.5 text-sky-600 hover:bg-sky-50 rounded"
+                          >
+                            <Edit2 className="w-4 h-4" />
+                          </button>
+                          <button
+                            onClick={() => deleteOperator(op.id)}
+                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
 
-          {/* TAB C: ALIGNED TARGET SEGMENTS */}
+          {/* TAB C: ALIGNED TARGET SEGMENTS (WITH MANUAL SORTING - REQ 1) */}
           {adminTab === 'segments' && isAdmin && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
                   <h2 className="text-lg font-bold text-slate-900">統一 Target Segment 分類</h2>
                   <p className="text-xs text-slate-500">
-                    用於橫向對齊各台不同名稱的客群（例如：轉台尊享、家庭共享、學生優惠）
+                    用於橫向對齊各台不同名稱的客群，可自訂排序順序（由小至大）控制下拉選單顯示次序
                   </p>
                 </div>
                 <button
-                  onClick={() => setEditingSegment({ name: '' })}
+                  onClick={() =>
+                    setEditingSegment({ name: '', sort_order: segments.length + 1 })
+                  }
                   className="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white text-sm font-bold px-4 py-2 rounded-lg"
                 >
                   <Plus className="w-4 h-4" />
@@ -2588,49 +2744,108 @@ export default function App() {
               </div>
 
               {editingSegment && (
-                <div className="bg-white rounded-xl shadow-md border-2 border-sky-500 p-4 flex items-center gap-3">
-                  <input
-                    type="text"
-                    placeholder="輸入統一客群名稱（例：大灣區商務客）"
-                    value={editingSegment.name}
-                    onChange={(e) => setEditingSegment({ ...editingSegment, name: e.target.value })}
-                    className="flex-1 border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                  />
-                  <button
-                    onClick={() => saveSegment(editingSegment)}
-                    className="px-4 py-2 bg-sky-600 text-white text-sm font-bold rounded-lg"
-                  >
-                    儲存
-                  </button>
-                  <button
-                    onClick={() => setEditingSegment(null)}
-                    className="px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                  >
-                    取消
-                  </button>
+                <div className="bg-white rounded-xl shadow-md border-2 border-sky-500 p-5 space-y-4 text-sm">
+                  <h3 className="font-bold text-slate-900">
+                    {editingSegment.id ? '編輯統一 Segment' : '新增統一 Segment'}
+                  </h3>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div className="md:col-span-2">
+                      <label className="block font-semibold mb-1">統一客群名稱 *</label>
+                      <input
+                        type="text"
+                        placeholder="輸入統一客群名稱（例：大灣區商務客）"
+                        value={editingSegment.name}
+                        onChange={(e) =>
+                          setEditingSegment({ ...editingSegment, name: e.target.value })
+                        }
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">排序順序 (由小至大)</label>
+                      <input
+                        type="number"
+                        value={editingSegment.sort_order ?? segments.length + 1}
+                        onChange={(e) =>
+                          setEditingSegment({ ...editingSegment, sort_order: e.target.value })
+                        }
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      onClick={() => setEditingSegment(null)}
+                      className="px-4 py-2 border border-slate-300 rounded-lg text-sm"
+                    >
+                      取消
+                    </button>
+                    <button
+                      onClick={() => saveSegment(editingSegment)}
+                      className="px-4 py-2 bg-sky-600 text-white text-sm font-bold rounded-lg"
+                    >
+                      儲存
+                    </button>
+                  </div>
                 </div>
               )}
 
-              <div className="bg-white rounded-xl border border-slate-200 divide-y divide-slate-200">
-                {segments.map((seg) => (
-                  <div key={seg.id} className="p-4 flex items-center justify-between">
-                    <span className="font-bold text-slate-800">{seg.name}</span>
-                    <div className="space-x-2">
-                      <button
-                        onClick={() => setEditingSegment(seg)}
-                        className="p-1.5 text-sky-600 hover:bg-sky-50 rounded"
-                      >
-                        <Edit2 className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => deleteSegment(seg.id)}
-                        className="p-1.5 text-rose-600 hover:bg-rose-50 rounded"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+              <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-600">
+                    <tr>
+                      <th className="p-3 w-28">排序</th>
+                      <th className="p-3">統一 Target Segment 名稱</th>
+                      <th className="p-3 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {segments.map((seg, index) => (
+                      <tr key={seg.id} className="hover:bg-slate-50">
+                        <td className="p-3 font-mono text-slate-600">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="w-6 text-center font-bold">{seg.sort_order}</span>
+                            <div className="flex flex-col">
+                              <button
+                                type="button"
+                                disabled={index === 0}
+                                onClick={() => moveSegmentOrder(index, -1)}
+                                title="上移"
+                                className="p-0.5 text-slate-500 hover:text-slate-900 disabled:opacity-25"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={index === segments.length - 1}
+                                onClick={() => moveSegmentOrder(index, 1)}
+                                title="下移"
+                                className="p-0.5 text-slate-500 hover:text-slate-900 disabled:opacity-25"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="p-3 font-bold text-slate-800">{seg.name}</td>
+                        <td className="p-3 text-right space-x-2">
+                          <button
+                            onClick={() => setEditingSegment(seg)}
+                            className="p-1.5 text-sky-600 hover:bg-sky-50 rounded"
+                          >
+                            <Edit2 className="w-4 h-4" />
+                          </button>
+                          <button
+                            onClick={() => deleteSegment(seg.id)}
+                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
@@ -2725,16 +2940,40 @@ export default function App() {
                 <table className="w-full text-left text-sm">
                   <thead className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-600">
                     <tr>
-                      <th className="p-3">排序</th>
+                      <th className="p-3 w-28">排序</th>
                       <th className="p-3">區間顯示標籤 (Range)</th>
                       <th className="p-3">歸類條件</th>
                       <th className="p-3 text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {priceRanges.map((pr) => (
+                    {priceRanges.map((pr, index) => (
                       <tr key={pr.id} className="hover:bg-slate-50">
-                        <td className="p-3 font-mono text-slate-500">{pr.sort_order}</td>
+                        <td className="p-3 font-mono text-slate-500">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="w-6 text-center font-bold">{pr.sort_order}</span>
+                            <div className="flex flex-col">
+                              <button
+                                type="button"
+                                disabled={index === 0}
+                                onClick={() => moveRangeOrder(index, -1)}
+                                title="上移"
+                                className="p-0.5 text-slate-500 hover:text-slate-900 disabled:opacity-25"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={index === priceRanges.length - 1}
+                                onClick={() => moveRangeOrder(index, 1)}
+                                title="下移"
+                                className="p-0.5 text-slate-500 hover:text-slate-900 disabled:opacity-25"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </td>
                         <td className="p-3 font-bold text-slate-900">{pr.label}</td>
                         <td className="p-3 text-slate-600">
                           {Number(pr.max_value) >= 999999
