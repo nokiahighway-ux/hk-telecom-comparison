@@ -29,7 +29,8 @@ import {
   Download,
   Store,
   ArrowUp,
-  ArrowDown
+  ArrowDown,
+  Copy
 } from 'lucide-react';
 
 // ==========================================
@@ -64,43 +65,59 @@ const formatDateTime = (isoString) => {
   )}:${pad(d.getMinutes())}`;
 };
 
-// Helper: Escape HTML for clean Excel XML/HTML Spreadsheet Export
-const escapeHtml = (str) =>
-  String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+// Helper: Normalize #RRGGBB to 6-char uppercase hex for xlsx-js-style
+const toHex6 = (hexStr, fallback = 'E2E8F0') => {
+  if (!hexStr) return fallback;
+  let clean = String(hexStr).replace('#', '').trim();
+  if (clean.length === 3) {
+    clean = clean
+      .split('')
+      .map((c) => c + c)
+      .join('');
+  }
+  return /^[0-9A-Fa-f]{6}$/.test(clean) ? clean.toUpperCase() : fallback;
+};
 
-// Helper: Trigger Download of .xls file compatible with MS Excel / WPS / Numbers
-const downloadExcelHtml = (filename, tableHtml) => {
-  const fullHtml = `
-    <html xmlns:o="urn:schemas-microsoft-com:office:office"
-          xmlns:x="urn:schemas-microsoft-com:office:excel"
-          xmlns:w="urn:schemas-microsoft-com:office:word"
-          xmlns="http://www.w3.org/TR/REC-html40">
-    <head>
-      <meta charset="UTF-8" />
-      <style>
-        table { border-collapse: collapse; font-family: Arial, "Microsoft JhengHei", sans-serif; font-size: 11pt; }
-        th, td { border: 1px solid #94a3b8; padding: 6px 8px; vertical-align: top; }
-        th { background-color: #e2e8f0; font-weight: bold; text-align: center; }
-      </style>
-    </head>
-    <body>${tableHtml}</body>
-    </html>
-  `;
-  const blob = new Blob(['\ufeff', fullHtml], {
-    type: 'application/vnd.ms-excel;charset=utf-8'
+// Helper: Lighten a hex color for sub-headers (mix with white)
+const lightenHex6 = (hexStr, ratio = 0.45) => {
+  const base = toHex6(hexStr, 'E2E8F0');
+  const r = parseInt(base.slice(0, 2), 16);
+  const g = parseInt(base.slice(2, 4), 16);
+  const b = parseInt(base.slice(4, 6), 16);
+  const lr = Math.round(r + (255 - r) * ratio);
+  const lg = Math.round(g + (255 - g) * ratio);
+  const lb = Math.round(b + (255 - b) * ratio);
+  return [lr, lg, lb]
+    .map((n) => n.toString(16).padStart(2, '0').toUpperCase())
+    .join('');
+};
+
+// Helper: Load xlsx-js-style dynamically for full cell styling (colors, borders, wrapText)
+const loadStyledXlsxLib = () => {
+  return new Promise((resolve, reject) => {
+    if (window.XLSX && window.XLSX.utils && window.XLSX.__isStyled) {
+      resolve(window.XLSX);
+      return;
+    }
+    const existing = document.querySelector('script[data-xlsx-style-cdn="true"]');
+    if (existing) {
+      existing.addEventListener('load', () => {
+        if (window.XLSX) window.XLSX.__isStyled = true;
+        resolve(window.XLSX);
+      });
+      existing.addEventListener('error', reject);
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js';
+    script.setAttribute('data-xlsx-style-cdn', 'true');
+    script.onload = () => {
+      if (window.XLSX) window.XLSX.__isStyled = true;
+      resolve(window.XLSX);
+    };
+    script.onerror = () => reject(new Error('無法載入 Excel 樣式匯出模組，請檢查網絡連線'));
+    document.head.appendChild(script);
   });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
 };
 
 export default function App() {
@@ -133,7 +150,7 @@ export default function App() {
   const [dbErrorMsg, setDbErrorMsg] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
-  // Front-end Filter State (Req 2: Default channel filtering to 網上商店)
+  // Front-end Filter State (Default channel filtering to 網上商店)
   const [selectedSegmentId, setSelectedSegmentId] = useState('');
   const [selectedOperatorIds, setSelectedOperatorIds] = useState([]);
   const [selectedChannelFilter, setSelectedChannelFilter] = useState('網上商店');
@@ -144,7 +161,7 @@ export default function App() {
   // Pop-up Detail Modal State
   const [detailOffer, setDetailOffer] = useState(null);
 
-  // Quick-Edit Modal State (for editing directly from Result page)
+  // Quick-Edit / Copy Modal State (for editing or copying directly from Result page)
   const [editingOffer, setEditingOffer] = useState(null);
   const [isQuickModalEdit, setIsQuickModalEdit] = useState(false);
 
@@ -197,19 +214,23 @@ export default function App() {
       if (segRes.error) throw segRes.error;
       if (offRes.error) throw offRes.error;
 
-      // Sort Operators by sort_order ascending
       const sortedOperators = [...(opRes.data || [])]
         .map((op, idx) => ({
           ...op,
-          sort_order: op.sort_order !== null && op.sort_order !== undefined ? Number(op.sort_order) : idx + 1
+          sort_order:
+            op.sort_order !== null && op.sort_order !== undefined
+              ? Number(op.sort_order)
+              : idx + 1
         }))
         .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name));
 
-      // Sort Segments by sort_order ascending
       const sortedSegments = [...(segRes.data || [])]
         .map((seg, idx) => ({
           ...seg,
-          sort_order: seg.sort_order !== null && seg.sort_order !== undefined ? Number(seg.sort_order) : idx + 1
+          sort_order:
+            seg.sort_order !== null && seg.sort_order !== undefined
+              ? Number(seg.sort_order)
+              : idx + 1
         }))
         .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name));
 
@@ -310,7 +331,6 @@ export default function App() {
   // FRONT-END MATRIX COMPUTATION (ACTIVE OFFERS ONLY)
   // ==========================================
   const activeOperators = useMemo(() => {
-    // Operators array is already sorted by sort_order
     return operators.filter((op) => selectedOperatorIds.includes(op.id));
   }, [operators, selectedOperatorIds]);
 
@@ -380,195 +400,364 @@ export default function App() {
   };
 
   // ==========================================
-  // EXCEL EXPORT HANDLERS
+  // STYLED .XLSX EXCEL EXPORT HANDLERS (MATCHING RESULT PAGE FORMAT)
   // ==========================================
 
-  // Export Result Page Matrix to Excel (Extra Premium styled same as promo_red)
-  const exportResultMatrixToExcel = () => {
-    const segObj = segments.find((s) => s.id === selectedSegmentId);
-    const segName = segObj ? segObj.name : 'All_Segments';
-    const dateStamp = new Date().toISOString().slice(0, 10);
+  // Export Result Page Matrix to styled .xlsx
+  const exportResultMatrixToExcel = async () => {
+    try {
+      const XLSX = await loadStyledXlsxLib();
+      const segObj = segments.find((s) => s.id === selectedSegmentId);
+      const segName = segObj ? segObj.name : 'All_Segments';
+      const channelLabel =
+        selectedChannelFilter === 'ALL' ? '全部渠道' : selectedChannelFilter;
+      const dateStamp = new Date().toISOString().slice(0, 10);
 
-    let html = `
-      <table>
-        <tr>
-          <th colspan="${1 + activeOperators.length * 2}" style="background-color:#0f172a;color:#ffffff;font-size:13pt;text-align:left;">
-            HK Mobile Plan Matrix — Target Segment: ${escapeHtml(segName)} (Channel: ${escapeHtml(
-      selectedChannelFilter === 'ALL' ? '全部渠道' : selectedChannelFilter
-    )}) | 匯出日期: ${dateStamp}
-          </th>
-        </tr>
-        <tr>
-          <th rowspan="2">Range (由平至貴)</th>
-          ${activeOperators
-            .map(
-              (op) =>
-                `<th colspan="2" style="background-color:${escapeHtml(
-                  op.color || '#e2e8f0'
-                )};">${escapeHtml(op.name)}</th>`
-            )
-            .join('')}
-        </tr>
-        <tr>
-          ${activeOperators
-            .map(
-              (op) => `
-              <th style="background-color:${escapeHtml(op.color || '#f1f5f9')};">Monthly Fee</th>
-              <th style="background-color:${escapeHtml(op.color || '#f1f5f9')};">Entitlement</th>
-            `
-            )
-            .join('')}
-        </tr>
-    `;
+      const totalCols = 1 + activeOperators.length * 2;
+      const ws = {};
+      const merges = [];
+      const rowsMeta = [];
 
-    matrixRows.forEach((row) => {
-      const maxStack = Math.max(
-        1,
-        ...activeOperators.map((op) => (row.byOperator[op.id] || []).length)
-      );
+      const thinBorder = {
+        top: { style: 'thin', color: { rgb: '94A3B8' } },
+        bottom: { style: 'thin', color: { rgb: '94A3B8' } },
+        left: { style: 'thin', color: { rgb: '94A3B8' } },
+        right: { style: 'thin', color: { rgb: '94A3B8' } }
+      };
 
-      for (let stackIdx = 0; stackIdx < maxStack; stackIdx++) {
-        html += '<tr>';
-        if (stackIdx === 0) {
-          html += `<td rowspan="${maxStack}" style="font-weight:bold;text-align:center;vertical-align:middle;background-color:#f8fafc;">${escapeHtml(
-            row.label
-          )}</td>`;
+      const mediumBottomBorder = {
+        ...thinBorder,
+        bottom: { style: 'medium', color: { rgb: '64748B' } }
+      };
+
+      const setCell = (r, c, value, style) => {
+        const addr = XLSX.utils.encode_cell({ r, c });
+        ws[addr] = { v: value, t: 's', s: style };
+      };
+
+      // Row 0: Title Banner
+      const bannerStyle = {
+        font: { name: 'Microsoft JhengHei', sz: 12, bold: true, color: { rgb: 'FFFFFF' } },
+        fill: { fgColor: { rgb: '0F172A' } },
+        alignment: { horizontal: 'left', vertical: 'center', wrapText: true },
+        border: thinBorder
+      };
+      for (let c = 0; c < totalCols; c++) {
+        setCell(
+          0,
+          c,
+          c === 0
+            ? `HK Mobile Plan Matrix — Segment: ${segName} | 渠道: ${channelLabel} | 匯出日期: ${dateStamp}`
+            : '',
+          bannerStyle
+        );
+      }
+      merges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: totalCols - 1 } });
+      rowsMeta[0] = { hpt: 28 };
+
+      // Row 1 & Row 2: Two-Tier Header
+      const rangeHeaderStyle = {
+        font: { name: 'Microsoft JhengHei', sz: 10, bold: true, color: { rgb: '1E293B' } },
+        fill: { fgColor: { rgb: 'F1F5F9' } },
+        alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+        border: mediumBottomBorder
+      };
+      setCell(1, 0, 'Range\n(平至貴)', rangeHeaderStyle);
+      setCell(2, 0, '', rangeHeaderStyle);
+      merges.push({ s: { r: 1, c: 0 }, e: { r: 2, c: 0 } });
+
+      activeOperators.forEach((op, idx) => {
+        const startCol = 1 + idx * 2;
+        const opHex = toHex6(op.color, 'E2E8F0');
+        const subHex = lightenHex6(op.color, 0.42);
+
+        const opTitleStyle = {
+          font: { name: 'Microsoft JhengHei', sz: 12, bold: true, color: { rgb: '0F172A' } },
+          fill: { fgColor: { rgb: opHex } },
+          alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+          border: thinBorder
+        };
+
+        const subHeaderStyle = {
+          font: { name: 'Microsoft JhengHei', sz: 10, bold: true, color: { rgb: '1E293B' } },
+          fill: { fgColor: { rgb: subHex } },
+          alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+          border: mediumBottomBorder
+        };
+
+        setCell(1, startCol, op.name, opTitleStyle);
+        setCell(1, startCol + 1, '', opTitleStyle);
+        merges.push({ s: { r: 1, c: startCol }, e: { r: 1, c: startCol + 1 } });
+
+        setCell(2, startCol, 'Monthly Fee', subHeaderStyle);
+        setCell(2, startCol + 1, 'Entitlement', subHeaderStyle);
+      });
+      rowsMeta[1] = { hpt: 26 };
+      rowsMeta[2] = { hpt: 22 };
+
+      // Data Rows
+      let currentRowIdx = 3;
+      matrixRows.forEach((row) => {
+        const maxStack = Math.max(
+          1,
+          ...activeOperators.map((op) => (row.byOperator[op.id] || []).length)
+        );
+
+        if (maxStack > 1) {
+          merges.push({
+            s: { r: currentRowIdx, c: 0 },
+            e: { r: currentRowIdx + maxStack - 1, c: 0 }
+          });
         }
 
-        activeOperators.forEach((op) => {
-          const offer = (row.byOperator[op.id] || [])[stackIdx];
-          if (!offer) {
-            html += '<td></td><td></td>';
-            return;
-          }
+        for (let stackIdx = 0; stackIdx < maxStack; stackIdx++) {
+          const rangeCellStyle = {
+            font: { name: 'Microsoft JhengHei', sz: 11, bold: true, color: { rgb: '1E293B' } },
+            fill: { fgColor: { rgb: 'F8FAFC' } },
+            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+            border: thinBorder
+          };
+          setCell(currentRowIdx, 0, stackIdx === 0 ? row.label : '', rangeCellStyle);
 
-          const feeText =
-            Number(offer.min_fee) === Number(offer.max_fee)
-              ? `$${offer.min_fee}`
-              : `$${offer.min_fee}-$${offer.max_fee}`;
+          let maxLinesInRow = 2;
 
-          const bgStyle = offer.is_highlighted ? 'background-color:#fde047;' : '';
+          activeOperators.forEach((op, opIdx) => {
+            const feeCol = 1 + opIdx * 2;
+            const entCol = feeCol + 1;
+            const offer = (row.byOperator[op.id] || [])[stackIdx];
 
-          const feeCellLines = [
-            `<strong>${escapeHtml(feeText)}</strong>`,
-            offer.fee_note_red
-              ? `<span style="color:#dc2626;font-weight:bold;">${escapeHtml(
-                  offer.fee_note_red
-                )}</span>`
-              : ''
-          ].filter(Boolean);
+            if (!offer) {
+              const emptyStyle = {
+                fill: { fgColor: { rgb: 'FFFFFF' } },
+                border: thinBorder
+              };
+              setCell(currentRowIdx, feeCol, '', emptyStyle);
+              setCell(currentRowIdx, entCol, '', emptyStyle);
+              return;
+            }
 
-          const entLines = [
-            offer.is_pool ? '<strong>[POOL DATA]</strong>' : '',
-            `<strong>${escapeHtml(offer.local_data)} (${escapeHtml(offer.network_type)})${
-              offer.fup_speed ? ` ${escapeHtml(offer.fup_speed)}` : ''
-            }</strong>`,
-            offer.cba_data ? escapeHtml(offer.cba_data) : '',
-            offer.apac_data ? escapeHtml(offer.apac_data) : '',
-            offer.vas && offer.vas.length > 0 ? escapeHtml(offer.vas.join(' / ')) : '',
-            ...(offer.premium_options || []).map((p, i) =>
-              `<span style="color:#dc2626;font-weight:bold;">${
-                offer.premium_options.length > 1 ? `${i + 1}. ${escapeHtml(p)}` : escapeHtml(p)
-              }</span>`
-            ),
-            offer.promo_red
-              ? `<span style="color:#dc2626;font-weight:bold;">${escapeHtml(
-                  offer.promo_red
-                )}</span>`
-              : ''
-          ].filter(Boolean);
+            const isYellow = Boolean(offer.is_highlighted);
+            const cellFillRgb = isYellow ? 'FDE047' : 'FFFFFF';
 
-          html += `<td style="${bgStyle}">${feeCellLines.join('<br/>')}</td>`;
-          html += `<td style="${bgStyle}">${entLines.join('<br/>')}</td>`;
-        });
+            const feeText =
+              Number(offer.min_fee) === Number(offer.max_fee)
+                ? `$${offer.min_fee}`
+                : `$${offer.min_fee}-$${offer.max_fee}`;
 
-        html += '</tr>';
-      }
-    });
+            const feeLines = [feeText];
+            if (offer.fee_note_red) {
+              feeLines.push(offer.fee_note_red);
+            }
+            const feeFullText = feeLines.join('\n');
 
-    html += '</table>';
-    downloadExcelHtml(`HK_Mobile_Matrix_${segName}_${dateStamp}.xls`, html);
+            const feeStyle = {
+              font: {
+                name: 'Microsoft JhengHei',
+                sz: 10,
+                bold: true,
+                color: { rgb: isYellow ? 'DC2626' : '0F172A' }
+              },
+              fill: { fgColor: { rgb: cellFillRgb } },
+              alignment: { horizontal: 'left', vertical: 'top', wrapText: true },
+              border: thinBorder
+            };
+            setCell(currentRowIdx, feeCol, feeFullText, feeStyle);
+
+            // Build Entitlement multi-line content
+            const entLines = [];
+            if (offer.is_pool) {
+              entLines.push('[POOL DATA]');
+            }
+            entLines.push(
+              `${offer.local_data} (${offer.network_type})${
+                offer.fup_speed ? ` ${offer.fup_speed}` : ''
+              }`
+            );
+            if (offer.cba_data) entLines.push(offer.cba_data);
+            if (offer.apac_data) entLines.push(offer.apac_data);
+            if (offer.vas && offer.vas.length > 0) {
+              entLines.push(offer.vas.join(' / '));
+            }
+            if (offer.premium_options && offer.premium_options.length > 0) {
+              offer.premium_options.forEach((p, idx) => {
+                entLines.push(
+                  offer.premium_options.length > 1 ? `★ ${idx + 1}. ${p}` : `★ ${p}`
+                );
+              });
+            }
+            if (offer.promo_red) {
+              entLines.push(`★ ${offer.promo_red}`);
+            }
+
+            const entFullText = entLines.join('\n');
+            const hasPromoOrPremium =
+              (offer.premium_options && offer.premium_options.length > 0) ||
+              Boolean(offer.promo_red);
+
+            const entStyle = {
+              font: {
+                name: 'Microsoft JhengHei',
+                sz: 10,
+                bold: hasPromoOrPremium,
+                color: { rgb: '0F172A' }
+              },
+              fill: { fgColor: { rgb: cellFillRgb } },
+              alignment: { horizontal: 'left', vertical: 'top', wrapText: true },
+              border: thinBorder
+            };
+            setCell(currentRowIdx, entCol, entFullText, entStyle);
+
+            // Estimate wrapped line count so row height fits all text comfortably
+            const estFeeLines = feeLines.reduce(
+              (acc, line) => acc + Math.max(1, Math.ceil(String(line).length / 18)),
+              0
+            );
+            const estEntLines = entLines.reduce(
+              (acc, line) => acc + Math.max(1, Math.ceil(String(line).length / 36)),
+              0
+            );
+            maxLinesInRow = Math.max(maxLinesInRow, estFeeLines, estEntLines);
+          });
+
+          rowsMeta[currentRowIdx] = { hpt: Math.max(36, maxLinesInRow * 16 + 10) };
+          currentRowIdx++;
+        }
+      });
+
+      ws['!ref'] = XLSX.utils.encode_range({
+        s: { r: 0, c: 0 },
+        e: { r: Math.max(2, currentRowIdx - 1), c: totalCols - 1 }
+      });
+      ws['!merges'] = merges;
+      ws['!rows'] = rowsMeta;
+
+      // Column widths matching Result page proportions (Fee : Entitlement = 22 : 42)
+      const cols = [{ wch: 13 }];
+      activeOperators.forEach(() => {
+        cols.push({ wch: 22 }, { wch: 42 });
+      });
+      ws['!cols'] = cols;
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Plan Matrix');
+      XLSX.writeFile(wb, `HK_Mobile_Matrix_${segName}_${dateStamp}.xlsx`);
+    } catch (err) {
+      alert('匯出 Excel (.xlsx) 失敗：' + err.message);
+    }
   };
 
-  // Export Backend Offers List to Excel
-  const exportBackendOffersToExcel = () => {
-    const dateStamp = new Date().toISOString().slice(0, 10);
-    const listToExport = offers
-      .filter((o) =>
-        adminStatusFilter === 'ALL' ? true : (o.status || 'Active') === adminStatusFilter
-      )
-      .sort((a, b) => Number(a.min_fee) - Number(b.min_fee));
+  // Export Backend Offers List to styled .xlsx
+  const exportBackendOffersToExcel = async () => {
+    try {
+      const XLSX = await loadStyledXlsxLib();
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const listToExport = offers
+        .filter((o) =>
+          adminStatusFilter === 'ALL' ? true : (o.status || 'Active') === adminStatusFilter
+        )
+        .sort((a, b) => Number(a.min_fee) - Number(b.min_fee));
 
-    let html = `
-      <table>
-        <tr>
-          <th>Offer ID</th>
-          <th>Status</th>
-          <th>電訊商 (Operator)</th>
-          <th>Target Segment</th>
-          <th>原始客群備註</th>
-          <th>銷售渠道 (Sales Channel)</th>
-          <th>最低平均月費 ($)</th>
-          <th>最高平均月費 ($)</th>
-          <th>月費紅字備註</th>
-          <th>月費計算明細</th>
-          <th>合約期</th>
-          <th>網絡制式</th>
-          <th>本地數據</th>
-          <th>FUP 速度</th>
-          <th>中澳漫遊</th>
-          <th>亞太/國際漫遊</th>
-          <th>Pool Data</th>
-          <th>Included VAS</th>
-          <th>Extra Premium</th>
-          <th>促銷紅字重點</th>
-          <th>黃底重點</th>
-          <th>Create Date</th>
-          <th>Modify Date</th>
-          <th>Expired Date</th>
-        </tr>
-    `;
+      const rowsData = listToExport.map((off) => {
+        const op = operators.find((o) => o.id === off.operator_id);
+        const seg = segments.find((s) => s.id === off.segment_id);
+        return {
+          'Offer ID': off.id,
+          Status: off.status || 'Active',
+          '電訊商 (Operator)': op?.name || off.operator_id,
+          'Target Segment': seg?.name || off.segment_id,
+          原始客群備註: off.operator_segment_name || '',
+          '銷售渠道 (Sales Channel)': off.sales_channel || '網上商店',
+          '最低平均月費 ($)': Number(off.min_fee) || 0,
+          '最高平均月費 ($)': Number(off.max_fee) || 0,
+          月費紅字備註: off.fee_note_red || '',
+          月費計算明細: off.fee_details || '',
+          合約期: formatContracts(off),
+          網絡制式: off.network_type || '',
+          本地數據: off.local_data || '',
+          'FUP 速度': off.fup_speed || '',
+          中澳漫遊: off.cba_data || '',
+          '亞太/國際漫遊': off.apac_data || '',
+          'Pool Data': off.is_pool ? 'Yes' : 'No',
+          'Included VAS': (off.vas || []).join(' / '),
+          'Extra Premium': (off.premium_options || []).join('\n'),
+          促銷紅字重點: off.promo_red || '',
+          黃底重點: off.is_highlighted ? 'Yes' : 'No',
+          'Create Date': formatDateTime(off.created_at),
+          'Modify Date': formatDateTime(off.updated_at),
+          'Expired Date': formatDateTime(off.expired_at)
+        };
+      });
 
-    listToExport.forEach((off) => {
-      const op = operators.find((o) => o.id === off.operator_id);
-      const seg = segments.find((s) => s.id === off.segment_id);
-      const isExpired = (off.status || 'Active') === 'Expired';
-      const statusStyle = isExpired
-        ? 'background-color:#fee2e2;color:#b91c1c;font-weight:bold;'
-        : 'background-color:#dcfce7;color:#15803d;font-weight:bold;';
+      const ws = XLSX.utils.json_to_sheet(rowsData);
 
-      html += `
-        <tr>
-          <td>${escapeHtml(off.id)}</td>
-          <td style="${statusStyle}">${escapeHtml(off.status || 'Active')}</td>
-          <td>${escapeHtml(op?.name || off.operator_id)}</td>
-          <td>${escapeHtml(seg?.name || off.segment_id)}</td>
-          <td>${escapeHtml(off.operator_segment_name || '')}</td>
-          <td>${escapeHtml(off.sales_channel || '網上商店')}</td>
-          <td>${escapeHtml(off.min_fee)}</td>
-          <td>${escapeHtml(off.max_fee)}</td>
-          <td>${escapeHtml(off.fee_note_red || '')}</td>
-          <td>${escapeHtml(off.fee_details || '')}</td>
-          <td>${escapeHtml(formatContracts(off))}</td>
-          <td>${escapeHtml(off.network_type || '')}</td>
-          <td>${escapeHtml(off.local_data || '')}</td>
-          <td>${escapeHtml(off.fup_speed || '')}</td>
-          <td>${escapeHtml(off.cba_data || '')}</td>
-          <td>${escapeHtml(off.apac_data || '')}</td>
-          <td>${off.is_pool ? 'Yes' : 'No'}</td>
-          <td>${escapeHtml((off.vas || []).join(' / '))}</td>
-          <td>${escapeHtml((off.premium_options || []).join(' ; '))}</td>
-          <td>${escapeHtml(off.promo_red || '')}</td>
-          <td>${off.is_highlighted ? 'Yes' : 'No'}</td>
-          <td>${escapeHtml(formatDateTime(off.created_at))}</td>
-          <td>${escapeHtml(formatDateTime(off.updated_at))}</td>
-          <td>${escapeHtml(formatDateTime(off.expired_at))}</td>
-        </tr>
-      `;
-    });
+      const thinBorder = {
+        top: { style: 'thin', color: { rgb: 'CBD5E1' } },
+        bottom: { style: 'thin', color: { rgb: 'CBD5E1' } },
+        left: { style: 'thin', color: { rgb: 'CBD5E1' } },
+        right: { style: 'thin', color: { rgb: 'CBD5E1' } }
+      };
 
-    html += '</table>';
-    downloadExcelHtml(`HK_Mobile_Offers_Master_${dateStamp}.xls`, html);
+      const range = XLSX.utils.decode_range(ws['!ref']);
+      for (let r = range.s.r; r <= range.e.r; r++) {
+        for (let c = range.s.c; c <= range.e.c; c++) {
+          const addr = XLSX.utils.encode_cell({ r, c });
+          if (!ws[addr]) continue;
+          if (r === 0) {
+            ws[addr].s = {
+              font: { name: 'Microsoft JhengHei', sz: 10, bold: true, color: { rgb: 'FFFFFF' } },
+              fill: { fgColor: { rgb: '0F172A' } },
+              alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+              border: thinBorder
+            };
+          } else {
+            const isExpired = listToExport[r - 1]?.status === 'Expired';
+            ws[addr].s = {
+              font: {
+                name: 'Microsoft JhengHei',
+                sz: 10,
+                color: { rgb: isExpired ? '991B1B' : '0F172A' }
+              },
+              fill: { fgColor: { rgb: isExpired ? 'FEF2F2' : 'FFFFFF' } },
+              alignment: { horizontal: 'left', vertical: 'top', wrapText: true },
+              border: thinBorder
+            };
+          }
+        }
+      }
+
+      ws['!cols'] = [
+        { wch: 18 },
+        { wch: 10 },
+        { wch: 16 },
+        { wch: 20 },
+        { wch: 20 },
+        { wch: 14 },
+        { wch: 16 },
+        { wch: 16 },
+        { wch: 24 },
+        { wch: 36 },
+        { wch: 16 },
+        { wch: 12 },
+        { wch: 14 },
+        { wch: 14 },
+        { wch: 16 },
+        { wch: 18 },
+        { wch: 10 },
+        { wch: 24 },
+        { wch: 30 },
+        { wch: 28 },
+        { wch: 10 },
+        { wch: 18 },
+        { wch: 18 },
+        { wch: 18 }
+      ];
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Offers Master');
+      XLSX.writeFile(wb, `HK_Mobile_Offers_Master_${dateStamp}.xlsx`);
+    } catch (err) {
+      alert('匯出 Excel (.xlsx) 失敗：' + err.message);
+    }
   };
 
   // ==========================================
@@ -612,7 +801,7 @@ export default function App() {
     }
   };
 
-  // --- 2A. OPERATORS (WITH MANUAL SORT ORDER - REQ 1) ---
+  // --- 2A. OPERATORS (WITH MANUAL SORT ORDER) ---
   const [editingOperator, setEditingOperator] = useState(null);
   const saveOperator = async (opData) => {
     if (!opData.name.trim()) {
@@ -685,7 +874,7 @@ export default function App() {
     }
   };
 
-  // --- 2B. SEGMENTS (WITH MANUAL SORT ORDER - REQ 1) ---
+  // --- 2B. SEGMENTS (WITH MANUAL SORT ORDER) ---
   const [editingSegment, setEditingSegment] = useState(null);
   const saveSegment = async (segData) => {
     if (!segData.name.trim()) {
@@ -813,7 +1002,7 @@ export default function App() {
     }
   };
 
-  // --- 3. OFFERS ---
+  // --- 3. OFFERS (NEW, EDIT & COPY) ---
   const openNewOfferForm = () => {
     setIsQuickModalEdit(false);
     setEditingOffer({
@@ -844,7 +1033,7 @@ export default function App() {
     });
   };
 
-  const openEditOfferForm = (off, asQuickModal = false) => {
+  const normalizeOfferForForm = (off) => {
     const existingContracts =
       Array.isArray(off.contract_options) && off.contract_options.length > 0
         ? off.contract_options
@@ -858,14 +1047,32 @@ export default function App() {
       standardSet.includes(String(c)) ? String(c) : 'Other'
     );
 
-    setIsQuickModalEdit(asQuickModal);
-    setEditingOffer({
+    return {
       ...off,
       status: off.status || 'Active',
       sales_channel: SALES_CHANNELS.includes(off.sales_channel) ? off.sales_channel : '網上商店',
       promo_red: off.promo_red || '',
       contract_options: Array.from(new Set(normalizedOptions)),
       other_contract_text: customItems.join(', ')
+    };
+  };
+
+  const openEditOfferForm = (off, asQuickModal = false) => {
+    setIsQuickModalEdit(asQuickModal);
+    setEditingOffer(normalizeOfferForForm(off));
+  };
+
+  const openCopyOfferForm = (off, asQuickModal = false) => {
+    const base = normalizeOfferForForm(off);
+    setIsQuickModalEdit(asQuickModal);
+    setEditingOffer({
+      ...base,
+      id: undefined,
+      isCopied: true,
+      status: 'Active',
+      created_at: null,
+      updated_at: null,
+      expired_at: null
     });
   };
 
@@ -977,7 +1184,11 @@ export default function App() {
   };
 
   const markOfferAsExpired = async (off) => {
-    if (!window.confirm('確定將此服務計劃設為 Expired（過期）？系統將即時記錄過期時間，並從前端一覽表隱藏。')) {
+    if (
+      !window.confirm(
+        '確定將此服務計劃設為 Expired（過期）？系統將即時記錄過期時間，並從前端一覽表隱藏。'
+      )
+    ) {
       return;
     }
     setIsLoading(true);
@@ -1024,9 +1235,20 @@ export default function App() {
       <div className="bg-white rounded-xl shadow-xl border-2 border-sky-500 p-4 sm:p-6 space-y-4">
         <div className="flex items-center justify-between border-b border-slate-200 pb-3">
           <div>
-            <h3 className="font-bold text-base text-slate-900">
-              {editingOffer.id ? '編輯服務計劃' : '新增服務計劃'}
-            </h3>
+            <div className="flex items-center gap-2">
+              <h3 className="font-bold text-base text-slate-900">
+                {editingOffer.id
+                  ? '編輯服務計劃'
+                  : editingOffer.isCopied
+                  ? '複製並建立新服務計劃'
+                  : '新增服務計劃'}
+              </h3>
+              {editingOffer.isCopied && (
+                <span className="bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold px-2.5 py-0.5 rounded-full">
+                  已複製原計劃設定
+                </span>
+              )}
+            </div>
             {editingOffer.id && (
               <div className="flex flex-wrap gap-3 text-[11px] text-slate-500 mt-1">
                 <span>建立時間: {formatDateTime(editingOffer.created_at)}</span>
@@ -1426,7 +1648,7 @@ export default function App() {
             onClick={() => saveOffer(editingOffer)}
             className="px-5 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-sm font-bold"
           >
-            儲存至雲端
+            {editingOffer.id ? '儲存修改至雲端' : '建立新計劃至雲端'}
           </button>
         </div>
       </div>
@@ -1637,7 +1859,7 @@ export default function App() {
                 </select>
               </div>
 
-              {/* Sales Channel Filter (Default = 網上商店 per Req 2) */}
+              {/* Sales Channel Filter (Default = 網上商店) */}
               <div className="flex items-center gap-1.5">
                 <label className="text-xs font-bold uppercase text-slate-500 whitespace-nowrap">
                   渠道:
@@ -1680,28 +1902,28 @@ export default function App() {
               </div>
             </div>
 
-            {/* Right Controls: Export Excel, Layout Switcher & Hint */}
+            {/* Right Controls: Export .xlsx, Layout Switcher & Hint */}
             <div className="flex flex-wrap items-center justify-between xl:justify-end gap-2.5 pt-1.5 xl:pt-0 border-t xl:border-t-0 border-slate-100">
               <div className="text-[11px] text-slate-500 hidden 2xl:flex items-center gap-1">
                 <Info className="w-3.5 h-3.5 text-sky-500 shrink-0" />
-                <span>僅顯示 Active 計劃 • 點擊查看明細</span>
+                <span>已凍結表頭與價格區間 • 點擊查看明細</span>
               </div>
 
-              {/* Export Result Page to Excel */}
+              {/* Export Result Page to styled .xlsx */}
               <button
                 onClick={exportResultMatrixToExcel}
                 disabled={matrixRows.length === 0 || activeOperators.length === 0}
                 className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-bold px-3 py-1 rounded-md shadow-2xs transition"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>匯出 Excel</span>
+                <span>匯出 .xlsx</span>
               </button>
 
               {/* Manual Layout Toggle */}
               <div className="inline-flex items-center bg-slate-100 p-0.5 rounded-md border border-slate-200">
                 <button
                   onClick={() => setViewMode('table')}
-                  title="1080P 全寬橫向一覽表"
+                  title="1080P 全寬橫向一覽表 (凍結表頭及價格區間)"
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition ${
                     effectiveDisplayMode === 'table'
                       ? 'bg-white text-slate-900 shadow-2xs'
@@ -1738,12 +1960,12 @@ export default function App() {
             </div>
           ) : effectiveDisplayMode === 'table' ? (
             /* ==========================================
-               100% FULL-SCREEN HIGH-DENSITY MATRIX TABLE
-               (REQ 5: MONTHLY FEE WIDTH 2X WIDER -> 36% : 64%)
+               100% FULL-SCREEN 1920x1080 MATRIX TABLE
+               (FROZEN HEADING & PRICE RANGE VIA STICKY VIEWPORT CONTAINER)
             ========================================== */
             <div className="w-full bg-white rounded-lg shadow-xs border border-slate-300 overflow-hidden">
-              <div className="w-full overflow-x-auto">
-                <table className="w-full table-fixed border-collapse text-left min-w-[960px]">
+              <div className="w-full max-h-[calc(100vh-116px)] overflow-auto relative">
+                <table className="w-full table-fixed border-separate border-spacing-0 text-left min-w-[960px]">
                   <colgroup>
                     <col style={{ width: '4.5%' }} />
                     {activeOperators.map((op) => {
@@ -1759,13 +1981,13 @@ export default function App() {
                     })}
                   </colgroup>
 
-                  {/* COMPACT TWO-TIER STICKY TABLE HEADER */}
+                  {/* FROZEN TWO-TIER STICKY TABLE HEADER */}
                   <thead>
-                    <tr>
+                    <tr className="h-[34px]">
                       <th
                         rowSpan={2}
                         style={{ width: '4.5%' }}
-                        className="sticky left-0 z-20 bg-slate-100 border-b-2 border-r border-slate-300 px-1 py-1.5 text-center text-[11px] xl:text-xs font-extrabold text-slate-700 uppercase"
+                        className="sticky top-0 left-0 z-30 bg-slate-100 border-b-2 border-r border-slate-300 px-1 py-1.5 text-center text-[11px] xl:text-xs font-extrabold text-slate-700 uppercase shadow-[1px_1px_0_0_#cbd5e1]"
                       >
                         Range
                         <div className="text-[9px] font-normal text-slate-500 leading-none mt-0.5">
@@ -1776,15 +1998,15 @@ export default function App() {
                         <th
                           key={op.id}
                           colSpan={2}
-                          className="border-b border-r border-slate-300 px-2 py-1.5 text-center text-sm xl:text-base font-black text-slate-900 tracking-wide"
-                          style={{ backgroundColor: op.color }}
+                          className="sticky top-0 z-20 border-b border-r border-slate-300 px-2 py-1.5 text-center text-sm xl:text-base font-black text-slate-900 tracking-wide"
+                          style={{ backgroundColor: op.color || '#e2e8f0' }}
                         >
                           {op.name}
                         </th>
                       ))}
                     </tr>
 
-                    <tr>
+                    <tr className="h-[26px]">
                       {activeOperators.map((op) => {
                         const opTotalPct = 95.5 / activeOperators.length;
                         const feePct = (opTotalPct * 0.36).toFixed(2);
@@ -1792,14 +2014,20 @@ export default function App() {
                         return (
                           <React.Fragment key={`${op.id}-sub`}>
                             <th
-                              className="border-b-2 border-r border-slate-300 px-1 py-1 text-center text-[10px] xl:text-[11px] font-bold text-slate-800 leading-tight"
-                              style={{ backgroundColor: `${op.color}99`, width: `${feePct}%` }}
+                              className="sticky top-[34px] z-20 border-b-2 border-r border-slate-300 px-1 py-1 text-center text-[10px] xl:text-[11px] font-bold text-slate-800 leading-tight bg-white"
+                              style={{
+                                backgroundImage: `linear-gradient(${op.color}99, ${op.color}99)`,
+                                width: `${feePct}%`
+                              }}
                             >
                               Monthly Fee
                             </th>
                             <th
-                              className="border-b-2 border-r border-slate-300 px-2 py-1 text-center text-[10px] xl:text-[11px] font-bold text-slate-800 leading-tight"
-                              style={{ backgroundColor: `${op.color}99`, width: `${entPct}%` }}
+                              className="sticky top-[34px] z-20 border-b-2 border-r border-slate-300 px-2 py-1 text-center text-[10px] xl:text-[11px] font-bold text-slate-800 leading-tight bg-white"
+                              style={{
+                                backgroundImage: `linear-gradient(${op.color}99, ${op.color}99)`,
+                                width: `${entPct}%`
+                              }}
                             >
                               Entitlement
                             </th>
@@ -1809,7 +2037,7 @@ export default function App() {
                     </tr>
                   </thead>
 
-                  {/* HIGH-DENSITY TABLE BODY */}
+                  {/* HIGH-DENSITY TABLE BODY WITH FROZEN PRICE RANGE COLUMN */}
                   <tbody>
                     {matrixRows.map((row) => {
                       const maxStack = Math.max(
@@ -1820,12 +2048,12 @@ export default function App() {
                       return Array.from({ length: maxStack }).map((_, stackIdx) => (
                         <tr
                           key={`${row.id}-${stackIdx}`}
-                          className="border-b border-slate-300 hover:bg-slate-50/70 transition"
+                          className="hover:bg-slate-50/70 transition"
                         >
                           {stackIdx === 0 && (
                             <td
                               rowSpan={maxStack}
-                              className="sticky left-0 z-10 bg-slate-50 border-r border-slate-300 px-1 py-2 text-center font-extrabold text-xs xl:text-sm text-slate-800 align-middle"
+                              className="sticky left-0 z-10 bg-slate-50 border-b border-r border-slate-300 px-1 py-2 text-center font-extrabold text-xs xl:text-sm text-slate-800 align-middle shadow-[1px_0_0_0_#cbd5e1]"
                             >
                               {row.label}
                             </td>
@@ -1837,8 +2065,8 @@ export default function App() {
                             if (!offer) {
                               return (
                                 <React.Fragment key={`${op.id}-empty-${stackIdx}`}>
-                                  <td className="border-r border-slate-200 px-2 py-1.5 bg-white"></td>
-                                  <td className="border-r border-slate-300 px-2 py-1.5 bg-white"></td>
+                                  <td className="border-b border-r border-slate-200 px-2 py-1.5 bg-white"></td>
+                                  <td className="border-b border-r border-slate-300 px-2 py-1.5 bg-white"></td>
                                 </React.Fragment>
                               );
                             }
@@ -1852,10 +2080,10 @@ export default function App() {
 
                             return (
                               <React.Fragment key={offer.id}>
-                                {/* Monthly Fee Cell (Req 4: Detail icon & Edit icon placed UNDER Monthly Fee) */}
+                                {/* Monthly Fee Cell (Detail, Edit & Copy icons placed UNDER Monthly Fee) */}
                                 <td
                                   onClick={() => setDetailOffer(offer)}
-                                  className={`border-r border-slate-200 px-2 py-1.5 align-top cursor-pointer group break-words ${cellBg}`}
+                                  className={`border-b border-r border-slate-200 px-2 py-1.5 align-top cursor-pointer group break-words ${cellBg}`}
                                 >
                                   <div
                                     className={`font-extrabold text-xs xl:text-sm leading-tight ${
@@ -1872,7 +2100,7 @@ export default function App() {
                                   )}
 
                                   {/* Icons row underneath Monthly Fee */}
-                                  <div className="flex items-center gap-1.5 mt-1.5 pt-1 border-t border-slate-200/70">
+                                  <div className="flex flex-wrap items-center gap-1 mt-1.5 pt-1 border-t border-slate-200/70">
                                     <button
                                       type="button"
                                       title="查看明細"
@@ -1880,31 +2108,45 @@ export default function App() {
                                         e.stopPropagation();
                                         setDetailOffer(offer);
                                       }}
-                                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-slate-900 transition"
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-slate-900 transition"
                                     >
                                       <Eye className="w-3 h-3" />
                                     </button>
 
                                     {canAccessAdmin && (
-                                      <button
-                                        type="button"
-                                        title="快速編輯此計劃"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          openEditOfferForm(offer, true);
-                                        }}
-                                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-sky-50 hover:bg-sky-100 text-sky-600 hover:text-sky-800 transition"
-                                      >
-                                        <Edit2 className="w-3 h-3" />
-                                      </button>
+                                      <>
+                                        <button
+                                          type="button"
+                                          title="快速編輯此計劃"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            openEditOfferForm(offer, true);
+                                          }}
+                                          className="inline-flex items-center px-1.5 py-0.5 rounded bg-sky-50 hover:bg-sky-100 text-sky-600 hover:text-sky-800 transition"
+                                        >
+                                          <Edit2 className="w-3 h-3" />
+                                        </button>
+
+                                        <button
+                                          type="button"
+                                          title="複製此計劃建立新 Offer"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            openCopyOfferForm(offer, true);
+                                          }}
+                                          className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-600 hover:text-indigo-800 transition"
+                                        >
+                                          <Copy className="w-3 h-3" />
+                                        </button>
+                                      </>
                                     )}
                                   </div>
                                 </td>
 
-                                {/* Wide Entitlement Cell (Req 3: Extra Premium same font format as 促銷紅字重點) */}
+                                {/* Wide Entitlement Cell */}
                                 <td
                                   onClick={() => setDetailOffer(offer)}
-                                  className={`border-r border-slate-300 px-2.5 py-1.5 align-top cursor-pointer text-[11px] xl:text-xs leading-snug break-words ${cellBg}`}
+                                  className={`border-b border-r border-slate-300 px-2.5 py-1.5 align-top cursor-pointer text-[11px] xl:text-xs leading-snug break-words ${cellBg}`}
                                 >
                                   {offer.is_pool && (
                                     <span className="inline-block bg-indigo-600 text-white text-[9px] font-bold px-1.5 py-0.2 rounded mr-1">
@@ -1931,7 +2173,7 @@ export default function App() {
                                     </div>
                                   )}
 
-                                  {/* Req 3: Extra Premium font format identical to 促銷紅字重點 */}
+                                  {/* Extra Premium font format identical to 促銷紅字重點 */}
                                   {offer.premium_options && offer.premium_options.length > 0 && (
                                     <div className="text-[10px] xl:text-[11px] font-bold text-red-600 mt-0.5 leading-tight">
                                       {offer.premium_options.length === 1 ? (
@@ -2003,8 +2245,8 @@ export default function App() {
                             <span className="font-black text-base text-slate-900">
                               {op?.name}
                             </span>
-                            <div className="flex items-center gap-2">
-                              <div className="text-right">
+                            <div className="flex items-center gap-1.5">
+                              <div className="text-right mr-1">
                                 <span
                                   className={`font-black text-lg ${
                                     offer.is_highlighted ? 'text-red-600' : 'text-slate-900'
@@ -2015,17 +2257,30 @@ export default function App() {
                                 <span className="text-xs text-slate-700 ml-0.5">/月</span>
                               </div>
                               {canAccessAdmin && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openEditOfferForm(offer, true);
-                                  }}
-                                  className="p-1.5 bg-white/80 hover:bg-white rounded-lg text-sky-700"
-                                  title="快速編輯此計劃"
-                                >
-                                  <Edit2 className="w-3.5 h-3.5" />
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openEditOfferForm(offer, true);
+                                    }}
+                                    className="p-1.5 bg-white/80 hover:bg-white rounded-lg text-sky-700"
+                                    title="快速編輯此計劃"
+                                  >
+                                    <Edit2 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openCopyOfferForm(offer, true);
+                                    }}
+                                    className="p-1.5 bg-white/80 hover:bg-white rounded-lg text-indigo-700"
+                                    title="複製此計劃建立新 Offer"
+                                  >
+                                    <Copy className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
                               )}
                             </div>
                           </div>
@@ -2062,7 +2317,6 @@ export default function App() {
                               </div>
                             )}
 
-                            {/* Req 3: Extra Premium same font format as 促銷紅字重點 */}
                             {offer.premium_options && offer.premium_options.length > 0 && (
                               <div className="text-xs font-bold text-red-600 pt-0.5 leading-tight">
                                 {offer.premium_options.map((opt, idx) => (
@@ -2091,7 +2345,7 @@ export default function App() {
       )}
 
       {/* ==========================================
-          QUICK EDIT MODAL (WHEN EDITING DIRECTLY FROM RESULT PAGE)
+          QUICK EDIT / COPY MODAL (FROM RESULT PAGE)
       ========================================== */}
       {editingOffer && isQuickModalEdit && (
         <div
@@ -2266,19 +2520,32 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+                  <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
                     {canAccessAdmin ? (
-                      <button
-                        onClick={() => {
-                          const target = detailOffer;
-                          setDetailOffer(null);
-                          openEditOfferForm(target, true);
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-sky-600 text-white text-xs font-bold rounded-lg hover:bg-sky-700"
-                      >
-                        <Edit2 className="w-3.5 h-3.5" />
-                        <span>編輯此計劃</span>
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => {
+                            const target = detailOffer;
+                            setDetailOffer(null);
+                            openEditOfferForm(target, true);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 bg-sky-600 text-white text-xs font-bold rounded-lg hover:bg-sky-700"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                          <span>編輯此計劃</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            const target = detailOffer;
+                            setDetailOffer(null);
+                            openCopyOfferForm(target, true);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 bg-indigo-600 text-white text-xs font-bold rounded-lg hover:bg-indigo-700"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>複製此計劃</span>
+                        </button>
+                      </div>
                     ) : (
                       <div />
                     )}
@@ -2408,7 +2675,7 @@ export default function App() {
                     className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold px-3.5 py-2 rounded-lg shadow-sm"
                   >
                     <Download className="w-4 h-4" />
-                    <span>匯出 Excel</span>
+                    <span>匯出 .xlsx</span>
                   </button>
 
                   <button
@@ -2519,7 +2786,7 @@ export default function App() {
                               )}
                             </td>
 
-                            <td className="p-3 text-right whitespace-nowrap space-x-1.5">
+                            <td className="p-3 text-right whitespace-nowrap space-x-1">
                               {!isExpired && (
                                 <button
                                   onClick={() => markOfferAsExpired(off)}
@@ -2530,6 +2797,15 @@ export default function App() {
                                   <span>設為 Expired</span>
                                 </button>
                               )}
+
+                              <button
+                                onClick={() => openCopyOfferForm(off, false)}
+                                title="複製此計劃建立新 Offer"
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded transition"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>複製</span>
+                              </button>
 
                               <button
                                 onClick={() => openEditOfferForm(off, false)}
@@ -2556,7 +2832,7 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB B: OPERATORS (WITH MANUAL SORTING - REQ 1) */}
+          {/* TAB B: OPERATORS (WITH MANUAL SORTING) */}
           {adminTab === 'operators' && isAdmin && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
@@ -2722,7 +2998,7 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB C: ALIGNED TARGET SEGMENTS (WITH MANUAL SORTING - REQ 1) */}
+          {/* TAB C: ALIGNED TARGET SEGMENTS (WITH MANUAL SORTING) */}
           {adminTab === 'segments' && isAdmin && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
