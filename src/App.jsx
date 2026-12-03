@@ -30,7 +30,9 @@ import {
   Store,
   ArrowUp,
   ArrowDown,
-  Copy
+  Copy,
+  History,
+  Search
 } from 'lucide-react';
 
 // ==========================================
@@ -53,16 +55,27 @@ const DEFAULT_RANGES = [
 
 const CONTRACT_PRESETS = ['6', '12', '24', '30', '36', 'Other'];
 const SALES_CHANNELS = ['門市', '直銷', '網上商店'];
+const NETWORK_TYPES = ['5G', '42Mbps', '4G全速'];
+const LOCAL_LOGS_STORAGE_KEY = 'hk_mobile_matrix_login_logs';
 
-// Helper: Format Timestamp cleanly (YYYY-MM-DD HH:mm)
-const formatDateTime = (isoString) => {
+// Helper: Normalize legacy network labels ("4.5G 42Mbps" -> "42Mbps", "4G" -> "4G全速")
+const normalizeNetworkType = (val) => {
+  const raw = String(val || '').trim();
+  if (raw === '4.5G 42Mbps') return '42Mbps';
+  if (raw === '4G') return '4G全速';
+  return raw || '5G';
+};
+
+// Helper: Format Timestamp cleanly (YYYY-MM-DD HH:mm:ss or YYYY-MM-DD HH:mm)
+const formatDateTime = (isoString, includeSeconds = false) => {
   if (!isoString) return '-';
   const d = new Date(isoString);
   if (Number.isNaN(d.getTime())) return '-';
   const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+  const base = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
     d.getHours()
   )}:${pad(d.getMinutes())}`;
+  return includeSeconds ? `${base}:${pad(d.getSeconds())}` : base;
 };
 
 // Helper: Normalize #RRGGBB to 6-char uppercase hex for xlsx-js-style
@@ -129,7 +142,7 @@ export default function App() {
 
   // Navigation State: 'matrix' | 'admin'
   const [activeView, setActiveView] = useState('matrix');
-  // Admin Sub-tabs: 'offers' | 'operators' | 'segments' | 'ranges' | 'users'
+  // Admin Sub-tabs: 'offers' | 'operators' | 'segments' | 'ranges' | 'users' | 'logs'
   const [adminTab, setAdminTab] = useState('offers');
 
   // Responsive Display Mode ('auto' | 'table' | 'cards')
@@ -144,6 +157,8 @@ export default function App() {
   const [segments, setSegments] = useState([]);
   const [priceRanges, setPriceRanges] = useState(DEFAULT_RANGES);
   const [offers, setOffers] = useState([]);
+  const [loginLogs, setLoginLogs] = useState([]);
+  const [logSearchText, setLogSearchText] = useState('');
 
   // Connection & Loading State
   const [dbStatus, setDbStatus] = useState('connecting');
@@ -201,12 +216,17 @@ export default function App() {
     setDbStatus('connecting');
     setDbErrorMsg('');
     try {
-      const [uRes, opRes, segRes, offRes, rangeRes] = await Promise.all([
+      const [uRes, opRes, segRes, offRes, rangeRes, logsRes] = await Promise.all([
         supabase.from('app_users').select('*'),
         supabase.from('operators').select('*'),
         supabase.from('segments').select('*'),
         supabase.from('offers').select('*'),
-        supabase.from('price_ranges').select('*').order('sort_order', { ascending: true })
+        supabase.from('price_ranges').select('*').order('sort_order', { ascending: true }),
+        supabase
+          .from('login_logs')
+          .select('*')
+          .order('login_time', { ascending: false })
+          .limit(500)
       ]);
 
       if (uRes.error) throw uRes.error;
@@ -241,9 +261,21 @@ export default function App() {
         (offRes.data || []).map((o) => ({
           ...o,
           status: o.status || 'Active',
-          sales_channel: SALES_CHANNELS.includes(o.sales_channel) ? o.sales_channel : '網上商店'
+          sales_channel: SALES_CHANNELS.includes(o.sales_channel) ? o.sales_channel : '網上商店',
+          network_type: normalizeNetworkType(o.network_type)
         }))
       );
+
+      if (!logsRes.error && Array.isArray(logsRes.data)) {
+        setLoginLogs(logsRes.data);
+      } else {
+        try {
+          const cached = JSON.parse(localStorage.getItem(LOCAL_LOGS_STORAGE_KEY) || '[]');
+          setLoginLogs(Array.isArray(cached) ? cached : []);
+        } catch {
+          setLoginLogs([]);
+        }
+      }
 
       if (!rangeRes.error && rangeRes.data && rangeRes.data.length > 0) {
         setPriceRanges(
@@ -275,9 +307,42 @@ export default function App() {
   }, []);
 
   // ==========================================
+  // RECORD LOGIN EVENT TO SUPABASE + LOCAL BACKUP
+  // ==========================================
+  const recordLoginActivity = async (userObj) => {
+    const nowIso = new Date().toISOString();
+    const logEntry = {
+      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      username: userObj.username,
+      user_name: userObj.name || userObj.username,
+      role: userObj.role || 'viewer',
+      login_time: nowIso
+    };
+
+    try {
+      const existing = JSON.parse(localStorage.getItem(LOCAL_LOGS_STORAGE_KEY) || '[]');
+      const nextLocal = [logEntry, ...(Array.isArray(existing) ? existing : [])].slice(0, 500);
+      localStorage.setItem(LOCAL_LOGS_STORAGE_KEY, JSON.stringify(nextLocal));
+    } catch {
+      // Ignore storage quota errors
+    }
+
+    try {
+      const { error } = await supabase.from('login_logs').insert(logEntry);
+      if (!error) {
+        setLoginLogs((prev) => [logEntry, ...prev]);
+      } else {
+        setLoginLogs((prev) => [logEntry, ...prev]);
+      }
+    } catch {
+      setLoginLogs((prev) => [logEntry, ...prev]);
+    }
+  };
+
+  // ==========================================
   // LOGIN HANDLER
   // ==========================================
-  const handleLogin = (e) => {
+  const handleLogin = async (e) => {
     e.preventDefault();
     setLoginError('');
     const matched = users.find(
@@ -286,6 +351,7 @@ export default function App() {
         u.password === loginPassword
     );
     if (matched) {
+      await recordLoginActivity(matched);
       setCurrentUser(matched);
       setActiveView('matrix');
     } else {
@@ -384,6 +450,20 @@ export default function App() {
     return rows;
   }, [filteredOffers, priceRanges]);
 
+  const filteredLoginLogs = useMemo(() => {
+    const q = logSearchText.trim().toLowerCase();
+    if (!q) return loginLogs;
+    return loginLogs.filter((item) => {
+      const formattedTime = formatDateTime(item.login_time, true).toLowerCase();
+      return (
+        String(item.username || '').toLowerCase().includes(q) ||
+        String(item.user_name || '').toLowerCase().includes(q) ||
+        String(item.role || '').toLowerCase().includes(q) ||
+        formattedTime.includes(q)
+      );
+    });
+  }, [loginLogs, logSearchText]);
+
   const toggleOperatorFilter = (opId) => {
     setSelectedOperatorIds((prev) =>
       prev.includes(opId) ? prev.filter((id) => id !== opId) : [...prev, opId]
@@ -400,10 +480,10 @@ export default function App() {
   };
 
   // ==========================================
-  // STYLED .XLSX EXCEL EXPORT HANDLERS (MATCHING RESULT PAGE FORMAT)
+  // STYLED .XLSX EXCEL EXPORT HANDLERS
   // ==========================================
 
-  // Export Result Page Matrix to styled .xlsx
+  // 1. Export Result Page Matrix to styled .xlsx
   const exportResultMatrixToExcel = async () => {
     try {
       const XLSX = await loadStyledXlsxLib();
@@ -538,6 +618,7 @@ export default function App() {
 
             const isYellow = Boolean(offer.is_highlighted);
             const cellFillRgb = isYellow ? 'FDE047' : 'FFFFFF';
+            const netLabel = normalizeNetworkType(offer.network_type);
 
             const feeText =
               Number(offer.min_fee) === Number(offer.max_fee)
@@ -569,7 +650,7 @@ export default function App() {
               entLines.push('[POOL DATA]');
             }
             entLines.push(
-              `${offer.local_data} (${offer.network_type})${
+              `${offer.local_data} (${netLabel})${
                 offer.fup_speed ? ` ${offer.fup_speed}` : ''
               }`
             );
@@ -607,7 +688,6 @@ export default function App() {
             };
             setCell(currentRowIdx, entCol, entFullText, entStyle);
 
-            // Estimate wrapped line count so row height fits all text comfortably
             const estFeeLines = feeLines.reduce(
               (acc, line) => acc + Math.max(1, Math.ceil(String(line).length / 18)),
               0
@@ -631,7 +711,6 @@ export default function App() {
       ws['!merges'] = merges;
       ws['!rows'] = rowsMeta;
 
-      // Column widths matching Result page proportions (Fee : Entitlement = 22 : 42)
       const cols = [{ wch: 13 }];
       activeOperators.forEach(() => {
         cols.push({ wch: 22 }, { wch: 42 });
@@ -646,7 +725,7 @@ export default function App() {
     }
   };
 
-  // Export Backend Offers List to styled .xlsx
+  // 2. Export Backend Offers List to styled .xlsx
   const exportBackendOffersToExcel = async () => {
     try {
       const XLSX = await loadStyledXlsxLib();
@@ -672,7 +751,7 @@ export default function App() {
           月費紅字備註: off.fee_note_red || '',
           月費計算明細: off.fee_details || '',
           合約期: formatContracts(off),
-          網絡制式: off.network_type || '',
+          網絡制式: normalizeNetworkType(off.network_type),
           本地數據: off.local_data || '',
           'FUP 速度': off.fup_speed || '',
           中澳漫遊: off.cba_data || '',
@@ -757,6 +836,80 @@ export default function App() {
       XLSX.writeFile(wb, `HK_Mobile_Offers_Master_${dateStamp}.xlsx`);
     } catch (err) {
       alert('匯出 Excel (.xlsx) 失敗：' + err.message);
+    }
+  };
+
+  // 3. Export Login Log Report to styled .xlsx
+  const exportLoginLogsToExcel = async () => {
+    try {
+      const XLSX = await loadStyledXlsxLib();
+      const dateStamp = new Date().toISOString().slice(0, 10);
+
+      const rowsData = filteredLoginLogs.map((log, index) => ({
+        '#': index + 1,
+        'Login ID': log.username || '-',
+        '登入時間 (Login Time)': formatDateTime(log.login_time, true),
+        用戶名稱: log.user_name || '-',
+        權限角色: String(log.role || '-').toUpperCase()
+      }));
+
+      const ws = XLSX.utils.json_to_sheet(rowsData);
+
+      const thinBorder = {
+        top: { style: 'thin', color: { rgb: 'CBD5E1' } },
+        bottom: { style: 'thin', color: { rgb: 'CBD5E1' } },
+        left: { style: 'thin', color: { rgb: 'CBD5E1' } },
+        right: { style: 'thin', color: { rgb: 'CBD5E1' } }
+      };
+
+      const range = XLSX.utils.decode_range(ws['!ref'] || 'A1:E1');
+      const rowsMeta = [];
+      for (let r = range.s.r; r <= range.e.r; r++) {
+        rowsMeta[r] = { hpt: r === 0 ? 26 : 22 };
+        for (let c = range.s.c; c <= range.e.c; c++) {
+          const addr = XLSX.utils.encode_cell({ r, c });
+          if (!ws[addr]) continue;
+          if (r === 0) {
+            ws[addr].s = {
+              font: { name: 'Microsoft JhengHei', sz: 10, bold: true, color: { rgb: 'FFFFFF' } },
+              fill: { fgColor: { rgb: '0F172A' } },
+              alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+              border: thinBorder
+            };
+          } else {
+            ws[addr].s = {
+              font: {
+                name: 'Microsoft JhengHei',
+                sz: 10,
+                bold: c === 1,
+                color: { rgb: '0F172A' }
+              },
+              fill: { fgColor: { rgb: r % 2 === 0 ? 'F8FAFC' : 'FFFFFF' } },
+              alignment: {
+                horizontal: c === 0 || c === 4 ? 'center' : 'left',
+                vertical: 'center',
+                wrapText: true
+              },
+              border: thinBorder
+            };
+          }
+        }
+      }
+
+      ws['!rows'] = rowsMeta;
+      ws['!cols'] = [
+        { wch: 8 },
+        { wch: 22 },
+        { wch: 26 },
+        { wch: 22 },
+        { wch: 16 }
+      ];
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Login Log Report');
+      XLSX.writeFile(wb, `HK_Mobile_Login_Logs_${dateStamp}.xlsx`);
+    } catch (err) {
+      alert('匯出登入紀錄 (.xlsx) 失敗：' + err.message);
     }
   };
 
@@ -1051,6 +1204,7 @@ export default function App() {
       ...off,
       status: off.status || 'Active',
       sales_channel: SALES_CHANNELS.includes(off.sales_channel) ? off.sales_channel : '網上商店',
+      network_type: normalizeNetworkType(off.network_type),
       promo_red: off.promo_red || '',
       contract_options: Array.from(new Set(normalizedOptions)),
       other_contract_text: customItems.join(', ')
@@ -1150,7 +1304,7 @@ export default function App() {
         contract_months: firstNumericContract ? Number(firstNumericContract) : 24,
         contract_options: finalContracts.length > 0 ? finalContracts : ['24'],
         is_pool: Boolean(offData.is_pool),
-        network_type: offData.network_type || '5G',
+        network_type: normalizeNetworkType(offData.network_type),
         local_data: offData.local_data || '',
         fup_speed: offData.fup_speed || '',
         cba_data: offData.cba_data || '',
@@ -1483,15 +1637,17 @@ export default function App() {
           <div>
             <label className="block font-semibold text-slate-700 mb-1">網絡制式</label>
             <select
-              value={editingOffer.network_type}
+              value={normalizeNetworkType(editingOffer.network_type)}
               onChange={(e) =>
                 setEditingOffer({ ...editingOffer, network_type: e.target.value })
               }
               className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
             >
-              <option value="5G">5G</option>
-              <option value="4.5G 42Mbps">4.5G 42Mbps</option>
-              <option value="4G">4G</option>
+              {NETWORK_TYPES.map((nt) => (
+                <option key={nt} value={nt}>
+                  {nt}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -2077,10 +2233,11 @@ export default function App() {
                                 : `$${offer.min_fee}-$${offer.max_fee}`;
 
                             const cellBg = offer.is_highlighted ? 'bg-yellow-300' : 'bg-white';
+                            const netLabel = normalizeNetworkType(offer.network_type);
 
                             return (
                               <React.Fragment key={offer.id}>
-                                {/* Monthly Fee Cell (Detail, Edit & Copy icons placed UNDER Monthly Fee) */}
+                                {/* Monthly Fee Cell */}
                                 <td
                                   onClick={() => setDetailOffer(offer)}
                                   className={`border-b border-r border-slate-200 px-2 py-1.5 align-top cursor-pointer group break-words ${cellBg}`}
@@ -2155,7 +2312,7 @@ export default function App() {
                                   )}
 
                                   <div className="font-bold text-slate-900">
-                                    {offer.local_data} ({offer.network_type})
+                                    {offer.local_data} ({netLabel})
                                     {offer.fup_speed ? ` ${offer.fup_speed}` : ''}
                                   </div>
 
@@ -2173,7 +2330,6 @@ export default function App() {
                                     </div>
                                   )}
 
-                                  {/* Extra Premium font format identical to 促銷紅字重點 */}
                                   {offer.premium_options && offer.premium_options.length > 0 && (
                                     <div className="text-[10px] xl:text-[11px] font-bold text-red-600 mt-0.5 leading-tight">
                                       {offer.premium_options.length === 1 ? (
@@ -2227,6 +2383,7 @@ export default function App() {
                         Number(offer.min_fee) === Number(offer.max_fee)
                           ? `$${offer.min_fee}`
                           : `$${offer.min_fee} - $${offer.max_fee}`;
+                      const netLabel = normalizeNetworkType(offer.network_type);
 
                       return (
                         <div
@@ -2299,7 +2456,7 @@ export default function App() {
                             )}
 
                             <div className="font-bold text-slate-900 text-sm sm:text-base">
-                              {offer.local_data} ({offer.network_type}){' '}
+                              {offer.local_data} ({netLabel}){' '}
                               {offer.fup_speed ? offer.fup_speed : ''}
                             </div>
 
@@ -2383,6 +2540,7 @@ export default function App() {
                 Number(detailOffer.min_fee) === Number(detailOffer.max_fee)
                   ? `$${detailOffer.min_fee}`
                   : `$${detailOffer.min_fee} - $${detailOffer.max_fee}`;
+              const netLabel = normalizeNetworkType(detailOffer.network_type);
 
               return (
                 <>
@@ -2449,7 +2607,7 @@ export default function App() {
                         <div>
                           <span className="text-slate-500">香港本地數據：</span>
                           <strong className="text-slate-900">
-                            {detailOffer.local_data} ({detailOffer.network_type})
+                            {detailOffer.local_data} ({netLabel})
                           </strong>
                         </div>
                         <div>
@@ -2630,6 +2788,18 @@ export default function App() {
                   <Users className="w-4 h-4" />
                   <span>帳號與權限</span>
                 </button>
+
+                <button
+                  onClick={() => setAdminTab('logs')}
+                  className={`inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold transition ${
+                    adminTab === 'logs'
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  <History className="w-4 h-4" />
+                  <span>登入紀錄 (Log Report)</span>
+                </button>
               </>
             )}
           </div>
@@ -2716,6 +2886,7 @@ export default function App() {
                         const op = operators.find((o) => o.id === off.operator_id);
                         const seg = segments.find((s) => s.id === off.segment_id);
                         const isExpired = (off.status || 'Active') === 'Expired';
+                        const netLabel = normalizeNetworkType(off.network_type);
 
                         return (
                           <tr
@@ -2761,7 +2932,7 @@ export default function App() {
 
                             <td className="p-3 text-xs text-slate-600">
                               <div className="font-semibold text-slate-800">
-                                {off.local_data} ({off.network_type}){' '}
+                                {off.local_data} ({netLabel}){' '}
                                 {off.cba_data ? `| ${off.cba_data}` : ''}
                               </div>
                               <div className="text-[11px] text-slate-500">
@@ -3410,6 +3581,106 @@ export default function App() {
                         </td>
                       </tr>
                     ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* TAB F: LOGIN LOG REPORT (EXPORT TO .XLSX) */}
+          {adminTab === 'logs' && isAdmin && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900">
+                    系統登入紀錄報表 (Log Report)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    自動記錄所有用戶的 Login ID 及登入時間，支援即時篩選及匯出 .xlsx
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={logSearchText}
+                      onChange={(e) => setLogSearchText(e.target.value)}
+                      placeholder="搜尋 Login ID / 日期時間..."
+                      className="pl-9 pr-3 py-1.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-sky-500 outline-none w-56 sm:w-64"
+                    />
+                  </div>
+
+                  <button
+                    onClick={fetchAllData}
+                    className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 text-xs sm:text-sm font-bold px-3 py-1.5 rounded-lg"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                    <span>重新整理</span>
+                  </button>
+
+                  <button
+                    onClick={exportLoginLogsToExcel}
+                    disabled={filteredLoginLogs.length === 0}
+                    className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs sm:text-sm font-bold px-3.5 py-1.5 rounded-lg shadow-sm"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>匯出 Log Report (.xlsx)</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-600">
+                    <tr>
+                      <th className="p-3 w-14 text-center">#</th>
+                      <th className="p-3">Login ID</th>
+                      <th className="p-3">登入時間 (Login Time)</th>
+                      <th className="p-3">顯示名稱</th>
+                      <th className="p-3">權限角色</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {filteredLoginLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="p-8 text-center text-slate-500">
+                          暫無符合條件的登入紀錄。
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredLoginLogs.map((log, idx) => (
+                        <tr key={log.id || idx} className="hover:bg-slate-50">
+                          <td className="p-3 text-center font-mono text-slate-400">
+                            {idx + 1}
+                          </td>
+                          <td className="p-3 font-mono font-bold text-slate-900">
+                            {log.username}
+                          </td>
+                          <td className="p-3 font-mono text-slate-700">
+                            <span className="inline-flex items-center gap-1.5">
+                              <Clock className="w-3.5 h-3.5 text-sky-600" />
+                              {formatDateTime(log.login_time, true)}
+                            </span>
+                          </td>
+                          <td className="p-3 text-slate-700">{log.user_name || '-'}</td>
+                          <td className="p-3">
+                            <span
+                              className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                                log.role === 'admin'
+                                  ? 'bg-purple-100 text-purple-800'
+                                  : log.role === 'editor'
+                                  ? 'bg-sky-100 text-sky-800'
+                                  : 'bg-slate-100 text-slate-700'
+                              }`}
+                            >
+                              {String(log.role || 'viewer').toUpperCase()}
+                            </span>
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
